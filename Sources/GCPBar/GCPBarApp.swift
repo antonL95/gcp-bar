@@ -2,36 +2,29 @@ import AppKit
 import GCPBarCore
 import SwiftUI
 
-@main
-struct GCPBarApp: App {
-    @StateObject private var store: MonitorStore
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var store: MonitorStore?
+    private var statusBarController: StatusBarController?
 
-    init() {
+    func applicationDidFinishLaunching(_ notification: Notification) {
         let monitorStore = MonitorStore()
-        _store = StateObject(wrappedValue: monitorStore)
+        store = monitorStore
+        statusBarController = StatusBarController(store: monitorStore)
         monitorStore.startPolling()
-        Task { @MainActor in
+        Task {
             await monitorStore.refreshNow()
         }
     }
+}
+
+@main
+struct GCPBarApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
     var body: some Scene {
-        MenuBarExtra {
-            PopoverView(store: store)
-                .frame(width: 372, height: 490)
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: store.menuBarNeedsAttention ? "exclamationmark.triangle.fill" : "cloud.fill")
-                Text(store.menuBarTitle)
-                    .monospacedDigit()
-            }
+        Settings {
+            EmptyView()
         }
-        .menuBarExtraStyle(.window)
-
-        Window("GCP Bar Settings", id: "settings") {
-            SettingsView(store: store)
-                .frame(width: 480, height: 480)
-        }
-        .windowResizability(.contentSize)
     }
 }

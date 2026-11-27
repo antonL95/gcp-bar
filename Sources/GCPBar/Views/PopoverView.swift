@@ -4,7 +4,7 @@ import SwiftUI
 
 struct PopoverView: View {
     @ObservedObject var store: MonitorStore
-    @Environment(\.openWindow) private var openWindow
+    let onOpenSettings: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -210,7 +210,6 @@ struct PopoverView: View {
     }
 
     private func openSettings() {
-        NSApp.activate(ignoringOtherApps: true)
-        openWindow(id: "settings")
+        onOpenSettings()
     }
 }
