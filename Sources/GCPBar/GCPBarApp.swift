@@ -30,7 +30,7 @@ struct GCPBarApp: App {
 
         Window("GCP Bar Settings", id: "settings") {
             SettingsView(store: store)
-                .frame(width: 480, height: 420)
+                .frame(width: 480, height: 480)
         }
         .windowResizability(.contentSize)
     }

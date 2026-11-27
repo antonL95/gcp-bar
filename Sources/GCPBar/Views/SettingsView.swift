@@ -8,6 +8,8 @@ struct SettingsView: View {
     @ObservedObject var store: MonitorStore
     @State private var bigQueryTable = ""
     @State private var bigQueryQueryProjectID = ""
+    @State private var creditGrantAmountString = ""
+    @State private var creditGrantStartDate = ""
     @State private var vmNamePrefix = ""
     @State private var hourlyRateString = "0.059"
     @State private var bigQueryRefreshMinutes = 15
@@ -87,6 +89,13 @@ struct SettingsView: View {
                     TextField("Table (project.dataset.table)", text: $bigQueryTable)
                         .textFieldStyle(.roundedBorder)
                     TextField("Query Project ID (optional)", text: $bigQueryQueryProjectID)
+                        .textFieldStyle(.roundedBorder)
+                }
+
+                Section("Credits Tracker (optional)") {
+                    TextField("Starting Credit Grant (e.g. 300)", text: $creditGrantAmountString)
+                        .textFieldStyle(.roundedBorder)
+                    TextField("Grant Start Date (YYYY-MM-DD)", text: $creditGrantStartDate)
                         .textFieldStyle(.roundedBorder)
                 }
 
@@ -190,6 +199,8 @@ struct SettingsView: View {
         let profileSettings = store.activeProfileSettings
         bigQueryTable = profileSettings.bigQueryTable ?? ""
         bigQueryQueryProjectID = profileSettings.bigQueryQueryProjectID ?? ""
+        creditGrantAmountString = profileSettings.creditGrantAmount.map { String(format: "%.2f", $0) } ?? ""
+        creditGrantStartDate = profileSettings.creditGrantStartDate ?? ""
         vmNamePrefix = profileSettings.vmNamePrefix
         hourlyRateString = String(format: "%.3f", profileSettings.estimatedHourlyRateUSD)
 
@@ -220,10 +231,34 @@ struct SettingsView: View {
             return
         }
 
+        let trimmedGrantAmount = creditGrantAmountString.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedGrantStart = creditGrantStartDate.trimmingCharacters(in: .whitespacesAndNewlines)
+        var parsedGrantAmount: Double?
+        var parsedGrantStart: String?
+
+        if !trimmedGrantAmount.isEmpty || !trimmedGrantStart.isEmpty {
+            guard let amount = Double(trimmedGrantAmount), amount > 0 else {
+                errorMessage = "Credit grant amount must be a positive number."
+                statusMessage = nil
+                return
+            }
+            do {
+                let validated = try CreditGrantConfig(amount: amount, startDate: trimmedGrantStart)
+                parsedGrantAmount = validated.amount
+                parsedGrantStart = validated.startDate
+            } catch {
+                errorMessage = "Grant start date must be a valid YYYY-MM-DD date."
+                statusMessage = nil
+                return
+            }
+        }
+
         let trimmedQueryProject = bigQueryQueryProjectID.trimmingCharacters(in: .whitespacesAndNewlines)
         var settings = store.activeProfileSettings
         settings.bigQueryTable = trimmedTable.isEmpty ? nil : trimmedTable
         settings.bigQueryQueryProjectID = trimmedQueryProject.isEmpty ? nil : trimmedQueryProject
+        settings.creditGrantAmount = parsedGrantAmount
+        settings.creditGrantStartDate = parsedGrantStart
         settings.vmNamePrefix = vmNamePrefix.trimmingCharacters(in: .whitespacesAndNewlines)
         settings.estimatedHourlyRateUSD = rate
 

@@ -4,7 +4,8 @@ A lightweight, native macOS menu bar application for monitoring monthly Google C
 
 ## Features
 
-- **Whole account monthly spend via BigQuery Billing Export:** Shows net monthly spend (gross cost plus credits) across your entire GCP billing account, with a toggle between **By Project** (including account level credits and expandable service rows) and **By Service** (with usage quantities).
+- **Whole account monthly spend via BigQuery Billing Export:** Shows gross usage, credits applied, and net billed spend (real money) across your entire GCP billing account, with a toggle between **By Project** (including account level credits and expandable service rows) and **By Service** (with usage quantities).
+- **Optional remaining credits tracker:** Enter your starting credit grant amount and grant start date in Profile Settings to estimate remaining credits by subtracting credits applied in BigQuery since that date.
 - **Live Compute Engine monitoring:** Works out of the box even before BigQuery Billing Export is configured. Displays currently running VMs, monthly VM minutes (with a 60 second minimum per VM and optional VM name prefix filter), and estimated monthly Compute cost.
 - **No periodic re-login with Service Account keys:** Supports both auto discovered `gcloud` CLI configurations and imported read only Service Account JSON keys (stored in macOS Keychain, never in `UserDefaults`).
 - **Month browsing with pinned menu bar:** Switch to previous calendar months in the popover while keeping the menu bar pinned to the current UTC month and live active VMs.

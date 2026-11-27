@@ -2,6 +2,7 @@ import Foundation
 
 public enum BigQueryValidationError: Error, Equatable, Sendable {
     case invalidTableReference(String)
+    case invalidCreditGrant
 }
 
 public struct BigQueryTableReference: Equatable, Sendable {
@@ -34,8 +35,26 @@ public protocol BigQueryBillingFetching: Sendable {
         tableReference: BigQueryTableReference,
         queryProjectID: String,
         month: YearMonth,
+        creditGrant: CreditGrantConfig?,
         accessToken: String
     ) async throws -> BillingSnapshot
+}
+
+public extension BigQueryBillingFetching {
+    func fetchMonthlyBilling(
+        tableReference: BigQueryTableReference,
+        queryProjectID: String,
+        month: YearMonth,
+        accessToken: String
+    ) async throws -> BillingSnapshot {
+        try await fetchMonthlyBilling(
+            tableReference: tableReference,
+            queryProjectID: queryProjectID,
+            month: month,
+            creditGrant: nil,
+            accessToken: accessToken
+        )
+    }
 }
 
 public struct BigQueryBillingClient: BigQueryBillingFetching {
@@ -49,13 +68,42 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
         tableReference: BigQueryTableReference,
         queryProjectID: String,
         month: YearMonth,
+        creditGrant: CreditGrantConfig? = nil,
         accessToken: String
     ) async throws -> BillingSnapshot {
         let encodedProject = try Self.validatedProjectPathSegment(queryProjectID)
 
-        let rows: [BigQueryQueryResponse.Row]
+        async let monthlyRowsTask: [BigQueryQueryResponse.Row] = fetchMonthlyRowsWithFallback(
+            encodedProject: encodedProject,
+            tableReference: tableReference,
+            month: month,
+            accessToken: accessToken
+        )
+
+        async let creditBalanceTask: CreditBalance? = {
+            guard let creditGrant else { return nil }
+            return try await fetchCreditBalanceWithFallback(
+                encodedProject: encodedProject,
+                tableReference: tableReference,
+                grant: creditGrant,
+                accessToken: accessToken
+            )
+        }()
+
+        let rows = try await monthlyRowsTask
+        let creditBalance = try await creditBalanceTask
+
+        return buildSnapshot(from: rows, month: month, creditBalance: creditBalance, fetchedAt: Date())
+    }
+
+    private func fetchMonthlyRowsWithFallback(
+        encodedProject: String,
+        tableReference: BigQueryTableReference,
+        month: YearMonth,
+        accessToken: String
+    ) async throws -> [BigQueryQueryResponse.Row] {
         do {
-            rows = try await executeQuery(
+            return try await executeMonthlyQuery(
                 encodedProject: encodedProject,
                 tableReference: tableReference,
                 month: month,
@@ -65,10 +113,40 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
         } catch let error as GCPAPIError {
             if case .httpStatus(400, let message) = error,
                message.contains("_PARTITIONTIME") {
-                rows = try await executeQuery(
+                return try await executeMonthlyQuery(
                     encodedProject: encodedProject,
                     tableReference: tableReference,
                     month: month,
+                    usePartitionFilter: false,
+                    accessToken: accessToken
+                )
+            }
+            throw error
+        }
+    }
+
+    private func fetchCreditBalanceWithFallback(
+        encodedProject: String,
+        tableReference: BigQueryTableReference,
+        grant: CreditGrantConfig,
+        accessToken: String
+    ) async throws -> CreditBalance {
+        let rows: [BigQueryQueryResponse.Row]
+        do {
+            rows = try await executeCreditGrantQuery(
+                encodedProject: encodedProject,
+                tableReference: tableReference,
+                grant: grant,
+                usePartitionFilter: true,
+                accessToken: accessToken
+            )
+        } catch let error as GCPAPIError {
+            if case .httpStatus(400, let message) = error,
+               message.contains("_PARTITIONTIME") {
+                rows = try await executeCreditGrantQuery(
+                    encodedProject: encodedProject,
+                    tableReference: tableReference,
+                    grant: grant,
                     usePartitionFilter: false,
                     accessToken: accessToken
                 )
@@ -77,20 +155,24 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
             }
         }
 
-        return buildSnapshot(from: rows, month: month, fetchedAt: Date())
+        let rawCredits = rows.first?.f.first?.v.flatMap(Double.init) ?? 0.0
+        let creditsUsed = max(0.0, -rawCredits)
+        let remaining = max(0.0, grant.amount - creditsUsed)
+        return CreditBalance(
+            grantAmount: grant.amount,
+            creditsUsed: creditsUsed,
+            remainingAmount: remaining,
+            startDate: grant.startDate
+        )
     }
 
-    private func executeQuery(
+    private func executeMonthlyQuery(
         encodedProject: String,
         tableReference: BigQueryTableReference,
         month: YearMonth,
         usePartitionFilter: Bool,
         accessToken: String
     ) async throws -> [BigQueryQueryResponse.Row] {
-        guard let url = URL(string: "https://bigquery.googleapis.com/bigquery/v2/projects/\(encodedProject)/queries") else {
-            throw GCPAPIError.httpStatus(0, "Invalid BigQuery project ID")
-        }
-
         let partitionStart = month.startDateUTC.addingTimeInterval(-3 * 86_400)
         let isoFormatter = ISO8601DateFormatter()
         isoFormatter.formatOptions = [.withInternetDateTime]
@@ -105,6 +187,8 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
           project.name AS project_name,
           service.description AS service_description,
           currency,
+          IFNULL(SUM(cost), 0) AS gross_cost,
+          IFNULL(SUM((SELECT SUM(c.amount) FROM UNNEST(credits) c)), 0) AS credits_total,
           IFNULL(SUM(cost), 0) + IFNULL(SUM((SELECT SUM(c.amount) FROM UNNEST(credits) c)), 0) AS net_cost,
           SUM(usage.amount) AS usage_amount,
           usage.unit AS usage_unit
@@ -126,6 +210,59 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
                 "parameterType": ["type": "STRING"],
                 "parameterValue": ["value": isoFormatter.string(from: partitionStart)]
             ])
+        }
+
+        return try await runSQL(
+            encodedProject: encodedProject,
+            sql: sql,
+            queryParameters: queryParameters,
+            accessToken: accessToken
+        )
+    }
+
+    private func executeCreditGrantQuery(
+        encodedProject: String,
+        tableReference: BigQueryTableReference,
+        grant: CreditGrantConfig,
+        usePartitionFilter: Bool,
+        accessToken: String
+    ) async throws -> [BigQueryQueryResponse.Row] {
+        let startTimestamp = "\(grant.startDate)T00:00:00Z"
+        let partitionClause = usePartitionFilter
+            ? "\n  AND _PARTITIONTIME >= TIMESTAMP(@grant_start)"
+            : ""
+
+        let sql = """
+        SELECT
+          IFNULL(SUM((SELECT SUM(c.amount) FROM UNNEST(credits) c)), 0) AS total_credits
+        FROM \(tableReference.qualifiedSQLIdentifier)
+        WHERE usage_start_time >= TIMESTAMP(@grant_start)\(partitionClause)
+        """
+
+        let queryParameters: [[String: Any]] = [
+            [
+                "name": "grant_start",
+                "parameterType": ["type": "STRING"],
+                "parameterValue": ["value": startTimestamp]
+            ]
+        ]
+
+        return try await runSQL(
+            encodedProject: encodedProject,
+            sql: sql,
+            queryParameters: queryParameters,
+            accessToken: accessToken
+        )
+    }
+
+    private func runSQL(
+        encodedProject: String,
+        sql: String,
+        queryParameters: [[String: Any]],
+        accessToken: String
+    ) async throws -> [BigQueryQueryResponse.Row] {
+        guard let url = URL(string: "https://bigquery.googleapis.com/bigquery/v2/projects/\(encodedProject)/queries") else {
+            throw GCPAPIError.httpStatus(0, "Invalid BigQuery project ID")
         }
 
         let payload: [String: Any] = [
@@ -248,9 +385,12 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
     private func buildSnapshot(
         from rows: [BigQueryQueryResponse.Row],
         month: YearMonth,
+        creditBalance: CreditBalance?,
         fetchedAt: Date
     ) -> BillingSnapshot {
         var currency = "USD"
+        var grossCost = 0.0
+        var creditsTotal = 0.0
         var totalNetCost = 0.0
 
         struct ServiceAccumulator {
@@ -270,17 +410,21 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
         var serviceMap: [String: ServiceAccumulator] = [:]
 
         for row in rows {
-            guard row.f.count >= 7 else { continue }
+            guard row.f.count >= 9 else { continue }
             let projectID = row.f[0].v
             let rawProjectName = row.f[1].v
             let serviceName = row.f[2].v ?? "Other"
             if let rowCurrency = row.f[3].v, !rowCurrency.isEmpty {
                 currency = rowCurrency
             }
-            let netCost = row.f[4].v.flatMap(Double.init) ?? 0.0
-            let usageAmount = row.f[5].v.flatMap(Double.init) ?? 0.0
-            let usageUnit = row.f[6].v
+            let rowGross = row.f[4].v.flatMap(Double.init) ?? 0.0
+            let rowCredits = row.f[5].v.flatMap(Double.init) ?? 0.0
+            let netCost = row.f[6].v.flatMap(Double.init) ?? (rowGross + rowCredits)
+            let usageAmount = row.f[7].v.flatMap(Double.init) ?? 0.0
+            let usageUnit = row.f[8].v
 
+            grossCost += rowGross
+            creditsTotal += rowCredits
             totalNetCost += netCost
 
             let projectKey = projectID ?? "__account_credits__"
@@ -378,7 +522,10 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
         return BillingSnapshot(
             month: month,
             currency: currency,
+            grossCost: grossCost,
+            creditsTotal: creditsTotal,
             totalNetCost: totalNetCost,
+            creditBalance: creditBalance,
             projects: projects,
             services: services,
             fetchedAt: fetchedAt

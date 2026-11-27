@@ -37,6 +37,7 @@ private actor StubBillingClient: BigQueryBillingFetching {
         tableReference: BigQueryTableReference,
         queryProjectID: String,
         month: YearMonth,
+        creditGrant: CreditGrantConfig?,
         accessToken: String
     ) async throws -> BillingSnapshot {
         try handler(month)

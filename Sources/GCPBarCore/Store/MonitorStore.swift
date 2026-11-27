@@ -473,12 +473,22 @@ public final class MonitorStore: ObservableObject {
             queryProjectID = profile.projectID
         }
 
+        let creditGrant: CreditGrantConfig?
+        if let amount = settings.creditGrantAmount,
+           let startDate = settings.creditGrantStartDate,
+           !startDate.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            creditGrant = try? CreditGrantConfig(amount: amount, startDate: startDate)
+        } else {
+            creditGrant = nil
+        }
+
         do {
             let snapshot = try await withTokenRetry(authMode: authMode) { token in
                 try await billingClient.fetchMonthlyBilling(
                     tableReference: tableRef,
                     queryProjectID: queryProjectID,
                     month: month,
+                    creditGrant: creditGrant,
                     accessToken: token
                 )
             }

@@ -72,7 +72,7 @@ struct BillingSectionView: View {
     private func snapshotContent(_ snapshot: BillingSnapshot, staleWarning: String?) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline) {
-                Text("Month total")
+                Text("Billed (real money)")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -80,6 +80,53 @@ struct BillingSectionView: View {
                     .font(.title3.weight(.semibold))
                     .monospacedDigit()
             }
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack {
+                    Text("Gross usage")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text(MonitorStore.formatCurrency(snapshot.grossCost, currency: snapshot.currency))
+                        .font(.caption)
+                        .monospacedDigit()
+                }
+                HStack {
+                    Text("Credits applied")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text(MonitorStore.formatCurrency(snapshot.creditsTotal, currency: snapshot.currency))
+                        .font(.caption.weight(.medium))
+                        .monospacedDigit()
+                        .foregroundStyle(snapshot.creditsTotal < 0 ? Color.green : Color.secondary)
+                }
+
+                if let balance = snapshot.creditBalance {
+                    Divider()
+                        .padding(.vertical, 2)
+                    HStack {
+                        Text("Est. credits left")
+                            .font(.caption.weight(.medium))
+                        Spacer()
+                        Text("\(MonitorStore.formatCurrency(balance.remainingAmount, currency: snapshot.currency)) / \(MonitorStore.formatCurrency(balance.grantAmount, currency: snapshot.currency))")
+                            .font(.caption.weight(.medium))
+                            .monospacedDigit()
+                            .foregroundStyle(balance.remainingAmount > 0 ? Color.green : Color.orange)
+                    }
+                    ProgressView(
+                        value: min(balance.creditsUsed, balance.grantAmount),
+                        total: max(balance.grantAmount, 0.01)
+                    )
+                    .controlSize(.small)
+                    Text("Used \(MonitorStore.formatCurrency(balance.creditsUsed, currency: snapshot.currency)) since \(balance.startDate)")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(8)
+            .background(Color.secondary.opacity(0.08))
+            .clipShape(RoundedRectangle(cornerRadius: 6))
 
             if let staleWarning {
                 Label("Stale data: \(staleWarning)", systemImage: "exclamationmark.triangle")

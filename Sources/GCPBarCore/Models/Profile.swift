@@ -36,19 +36,36 @@ public struct ProfileSettings: Hashable, Codable, Sendable {
     public var vmNamePrefix: String
     public var estimatedHourlyRateUSD: Double
     public var authModeOverride: AuthMode?
+    public var creditGrantAmount: Double?
+    public var creditGrantStartDate: String?
 
     public init(
         bigQueryTable: String? = nil,
         bigQueryQueryProjectID: String? = nil,
         vmNamePrefix: String = "",
         estimatedHourlyRateUSD: Double = 0.059,
-        authModeOverride: AuthMode? = nil
+        authModeOverride: AuthMode? = nil,
+        creditGrantAmount: Double? = nil,
+        creditGrantStartDate: String? = nil
     ) {
         self.bigQueryTable = bigQueryTable
         self.bigQueryQueryProjectID = bigQueryQueryProjectID
         self.vmNamePrefix = vmNamePrefix
         self.estimatedHourlyRateUSD = estimatedHourlyRateUSD
         self.authModeOverride = authModeOverride
+        self.creditGrantAmount = creditGrantAmount
+        self.creditGrantStartDate = creditGrantStartDate
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        bigQueryTable = try container.decodeIfPresent(String.self, forKey: .bigQueryTable)
+        bigQueryQueryProjectID = try container.decodeIfPresent(String.self, forKey: .bigQueryQueryProjectID)
+        vmNamePrefix = try container.decodeIfPresent(String.self, forKey: .vmNamePrefix) ?? ""
+        estimatedHourlyRateUSD = try container.decodeIfPresent(Double.self, forKey: .estimatedHourlyRateUSD) ?? 0.059
+        authModeOverride = try container.decodeIfPresent(AuthMode.self, forKey: .authModeOverride)
+        creditGrantAmount = try container.decodeIfPresent(Double.self, forKey: .creditGrantAmount)
+        creditGrantStartDate = try container.decodeIfPresent(String.self, forKey: .creditGrantStartDate)
     }
 }
 

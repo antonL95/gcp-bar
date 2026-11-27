@@ -46,6 +46,8 @@ final class BigQueryBillingClientTests: XCTestCase {
                 { "v": "Project Alpha" },
                 { "v": "Compute Engine" },
                 { "v": "USD" },
+                { "v": "10.00" },
+                { "v": "-1.90" },
                 { "v": "8.10" },
                 { "v": "120.5" },
                 { "v": "seconds" }
@@ -58,6 +60,8 @@ final class BigQueryBillingClientTests: XCTestCase {
                 { "v": "Cloud Run" },
                 { "v": "USD" },
                 { "v": "4.05" },
+                { "v": "0" },
+                { "v": "4.05" },
                 { "v": "50000" },
                 { "v": "requests" }
               ]
@@ -69,6 +73,8 @@ final class BigQueryBillingClientTests: XCTestCase {
                 { "v": "Cloud Storage" },
                 { "v": "USD" },
                 { "v": "2.17" },
+                { "v": "0" },
+                { "v": "2.17" },
                 { "v": "12.0" },
                 { "v": "byte-seconds" }
               ]
@@ -79,6 +85,8 @@ final class BigQueryBillingClientTests: XCTestCase {
                 { "v": null },
                 { "v": "Account Credits" },
                 { "v": "USD" },
+                { "v": "0" },
+                { "v": "-1.50" },
                 { "v": "-1.50" },
                 { "v": "0" },
                 { "v": null }
@@ -99,11 +107,15 @@ final class BigQueryBillingClientTests: XCTestCase {
             tableReference: table,
             queryProjectID: "query-proj",
             month: month,
+            creditGrant: nil,
             accessToken: "ya29.token"
         )
 
         XCTAssertEqual(snapshot.currency, "USD")
+        XCTAssertEqual(snapshot.grossCost, 16.22, accuracy: 0.001)
+        XCTAssertEqual(snapshot.creditsTotal, -3.40, accuracy: 0.001)
         XCTAssertEqual(snapshot.totalNetCost, 12.82, accuracy: 0.001)
+        XCTAssertNil(snapshot.creditBalance)
         XCTAssertEqual(snapshot.projects.count, 3)
 
         XCTAssertEqual(snapshot.projects[0].projectID, "proj-a")
@@ -142,6 +154,67 @@ final class BigQueryBillingClientTests: XCTestCase {
         XCTAssertTrue(query.contains("GROUP BY project_id, project_name, service_description, currency, usage_unit"))
     }
 
+    func testComputesRemainingCreditBalanceWhenGrantConfigured() async throws {
+        let monthlyJSON = """
+        {
+          "jobComplete": true,
+          "rows": [
+            {
+              "f": [
+                { "v": "proj-a" },
+                { "v": "Alpha" },
+                { "v": "Compute Engine" },
+                { "v": "USD" },
+                { "v": "12.00" },
+                { "v": "-12.00" },
+                { "v": "0.00" },
+                { "v": "60" },
+                { "v": "seconds" }
+              ]
+            }
+          ]
+        }
+        """
+        let grantCreditsJSON = """
+        {
+          "jobComplete": true,
+          "rows": [
+            { "f": [{ "v": "-42.50" }] }
+          ]
+        }
+        """
+
+        let http = StubHTTPClient { request in
+            let body = String(data: request.httpBody ?? Data(), encoding: .utf8) ?? ""
+            if body.contains("@grant_start") {
+                return HTTPResponse(statusCode: 200, data: Data(grantCreditsJSON.utf8))
+            }
+            return HTTPResponse(statusCode: 200, data: Data(monthlyJSON.utf8))
+        }
+
+        let client = BigQueryBillingClient(httpClient: http)
+        let table = try BigQueryTableReference(rawValue: "billing-proj.billing_export.gcp_billing_export_v1_123456")
+        let month = try XCTUnwrap(YearMonth(isoString: "2026-11"))
+        let grant = try CreditGrantConfig(amount: 300.0, startDate: "2026-10-01")
+
+        let snapshot = try await client.fetchMonthlyBilling(
+            tableReference: table,
+            queryProjectID: "query-proj",
+            month: month,
+            creditGrant: grant,
+            accessToken: "ya29.token"
+        )
+
+        XCTAssertEqual(snapshot.grossCost, 12.00, accuracy: 0.001)
+        XCTAssertEqual(snapshot.creditsTotal, -12.00, accuracy: 0.001)
+        XCTAssertEqual(snapshot.totalNetCost, 0.00, accuracy: 0.001)
+        let balance = try XCTUnwrap(snapshot.creditBalance)
+        XCTAssertEqual(balance.grantAmount, 300.0, accuracy: 0.001)
+        XCTAssertEqual(balance.creditsUsed, 42.50, accuracy: 0.001)
+        XCTAssertEqual(balance.remainingAmount, 257.50, accuracy: 0.001)
+        XCTAssertEqual(balance.startDate, "2026-10-01")
+    }
+
     func testPollsUntilJobCompleteAndPaginatesRows() async throws {
         let page0Incomplete = """
         {
@@ -155,7 +228,7 @@ final class BigQueryBillingClientTests: XCTestCase {
           "jobReference": { "projectId": "query-proj", "jobId": "job-123", "location": "EU" },
           "pageToken": "tok-2",
           "rows": [
-            { "f": [{ "v": "proj-a" }, { "v": "Alpha" }, { "v": "Compute Engine" }, { "v": "USD" }, { "v": "5.00" }, { "v": "10" }, { "v": "seconds" }] }
+            { "f": [{ "v": "proj-a" }, { "v": "Alpha" }, { "v": "Compute Engine" }, { "v": "USD" }, { "v": "5.00" }, { "v": "0" }, { "v": "5.00" }, { "v": "10" }, { "v": "seconds" }] }
           ]
         }
         """
@@ -164,7 +237,7 @@ final class BigQueryBillingClientTests: XCTestCase {
           "jobComplete": true,
           "jobReference": { "projectId": "query-proj", "jobId": "job-123", "location": "EU" },
           "rows": [
-            { "f": [{ "v": "proj-b" }, { "v": "Beta" }, { "v": "Cloud Run" }, { "v": "USD" }, { "v": "3.25" }, { "v": "20" }, { "v": "requests" }] }
+            { "f": [{ "v": "proj-b" }, { "v": "Beta" }, { "v": "Cloud Run" }, { "v": "USD" }, { "v": "3.25" }, { "v": "0" }, { "v": "3.25" }, { "v": "20" }, { "v": "requests" }] }
           ]
         }
         """
