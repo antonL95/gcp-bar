@@ -7,26 +7,24 @@ struct PopoverView: View {
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        VStack(alignment: .leading, spacing: 10) {
             headerBar
                 .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-
-            Divider()
+                .padding(.top, 14)
 
             if store.activeProfile == nil {
                 emptyProfilesState
-                    .padding(16)
+                    .modernCard()
+                    .padding(.horizontal, 14)
+                Spacer(minLength: 0)
             } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 12) {
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 10) {
                         BillingSectionView(
                             state: store.popoverBilling,
                             breakdownMode: $store.breakdownMode,
                             onOpenSettings: openSettings
                         )
-
-                        Divider()
 
                         ComputeSectionView(
                             state: store.popoverCompute,
@@ -34,17 +32,16 @@ struct PopoverView: View {
                             selectedMonth: store.selectedMonth
                         )
                     }
-                    .padding(14)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 2)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
 
-            Divider()
-
             footerBar
                 .padding(.horizontal, 14)
-                .padding(.vertical, 8)
+                .padding(.bottom, 12)
         }
         .onAppear {
             if case .idle = store.currentMonthCompute {
@@ -57,8 +54,8 @@ struct PopoverView: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 if store.profiles.isEmpty {
-                    Text("GCP Bar")
-                        .font(.headline)
+                    Label("GCP Bar", systemImage: "cloud.fill")
+                        .font(.system(.headline, design: .rounded))
                 } else {
                     Picker("Profile", selection: Binding(
                         get: { store.activeProfileID ?? "" },
@@ -72,32 +69,37 @@ struct PopoverView: View {
                     }
                     .labelsHidden()
                     .pickerStyle(.menu)
-                    .frame(maxWidth: 165, alignment: .leading)
+                    .controlSize(.small)
+                    .frame(maxWidth: 145, alignment: .leading)
                 }
 
-                Spacer()
+                Spacer(minLength: 4)
 
                 HStack(spacing: 4) {
                     Button {
                         Task { await store.selectMonth(store.selectedMonth.previous()) }
                     } label: {
                         Image(systemName: "chevron.left")
+                            .font(.system(size: 10, weight: .semibold))
                     }
-                    .buttonStyle(.borderless)
+                    .buttonStyle(.plain)
 
                     Text(store.selectedMonth.displayName)
-                        .font(.caption.weight(.medium))
+                        .font(.system(size: 11, weight: .semibold, design: .rounded))
                         .monospacedDigit()
-                        .frame(minWidth: 62)
+                        .frame(minWidth: 58)
 
                     Button {
                         Task { await store.selectMonth(store.selectedMonth.next()) }
                     } label: {
                         Image(systemName: "chevron.right")
+                            .font(.system(size: 10, weight: .semibold))
                     }
-                    .buttonStyle(.borderless)
+                    .buttonStyle(.plain)
+                    .opacity(store.selectedMonth >= YearMonth.current() ? 0.3 : 1.0)
                     .disabled(store.selectedMonth >= YearMonth.current())
                 }
+                .modernPill()
 
                 Button {
                     Task { await store.refreshNow() }
@@ -105,44 +107,48 @@ struct PopoverView: View {
                     if store.isRefreshing {
                         ProgressView()
                             .controlSize(.small)
-                            .scaleEffect(0.7)
+                            .scaleEffect(0.65)
                     } else {
                         Image(systemName: "arrow.clockwise")
                     }
                 }
-                .buttonStyle(.borderless)
+                .buttonStyle(ModernIconButtonStyle())
                 .help("Refresh now")
 
                 Button(action: openSettings) {
                     Image(systemName: "gearshape")
                 }
-                .buttonStyle(.borderless)
+                .buttonStyle(ModernIconButtonStyle())
                 .help("Settings")
             }
 
             if let profile = store.activeProfile {
                 HStack(spacing: 6) {
+                    Image(systemName: "folder.fill")
+                        .font(.system(size: 9))
+                        .foregroundStyle(.secondary)
                     Text(profile.projectID)
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                     if case .serviceAccount = store.effectiveAuthMode(for: profile) {
-                        Text("Service Account")
-                            .font(.caption2)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(Color.accentColor.opacity(0.15))
-                            .clipShape(Capsule())
+                        Label("Service Account", systemImage: "key.fill")
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundStyle(Color.accentColor)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.accentColor.opacity(0.14), in: Capsule())
                     }
                 }
+                .padding(.horizontal, 2)
             }
         }
     }
 
     private var emptyProfilesState: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("No GCP profiles found")
-                .font(.subheadline.weight(.semibold))
+        VStack(alignment: .leading, spacing: 10) {
+            Label("No GCP profiles found", systemImage: "cloud.slash")
+                .font(.system(.subheadline, design: .rounded, weight: .semibold))
             Text("Configure gcloud CLI or import a read-only Service Account JSON key in Settings.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -153,11 +159,16 @@ struct PopoverView: View {
     }
 
     private var footerBar: some View {
-        HStack {
+        HStack(spacing: 8) {
             if let lastUpdated = lastUpdatedDate {
-                Text("Updated \(lastUpdated, style: .relative) ago")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(store.menuBarNeedsAttention ? Color.orange : Color.green)
+                        .frame(width: 6, height: 6)
+                    Text("Updated \(lastUpdated, style: .relative) ago")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
             } else {
                 Text("Ready")
                     .font(.caption2)
@@ -166,21 +177,28 @@ struct PopoverView: View {
 
             Spacer()
 
-            Button("Billing Console") {
+            Button {
                 if let url = URL(string: "https://console.cloud.google.com/billing") {
                     NSWorkspace.shared.open(url)
                 }
+            } label: {
+                Label("Console", systemImage: "arrow.up.right")
+                    .font(.caption2.weight(.medium))
             }
-            .buttonStyle(.link)
-            .font(.caption)
+            .buttonStyle(.plain)
+            .foregroundStyle(Color.accentColor)
+
+            Text("·")
+                .foregroundStyle(.quaternary)
 
             Button("Quit") {
                 NSApplication.shared.terminate(nil)
             }
-            .buttonStyle(.borderless)
-            .font(.caption)
+            .buttonStyle(.plain)
+            .font(.caption2.weight(.medium))
             .foregroundStyle(.secondary)
         }
+        .padding(.horizontal, 4)
     }
 
     private var lastUpdatedDate: Date? {

@@ -8,29 +8,47 @@ struct ComputeSectionView: View {
     let selectedMonth: YearMonth
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("Compute Engine")
-                    .font(.caption.weight(.semibold))
+                Label("Compute Engine", systemImage: "cpu.fill")
+                    .font(.system(.caption, design: .rounded, weight: .semibold))
                     .foregroundStyle(.secondary)
                 Spacer()
                 let count = liveRunningVMs.count
-                Text(count == 1 ? "1 active VM" : "\(count) active VMs")
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(count > 0 ? Color.green : Color.secondary)
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(count > 0 ? Color.green : Color.secondary.opacity(0.4))
+                        .frame(width: 6, height: 6)
+                    Text(count == 1 ? "1 active" : "\(count) active")
+                        .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                        .foregroundStyle(count > 0 ? Color.green : Color.secondary)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(
+                    (count > 0 ? Color.green : Color.secondary).opacity(0.12),
+                    in: Capsule()
+                )
             }
 
             if !liveRunningVMs.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
                     ForEach(liveRunningVMs) { vm in
-                        HStack {
-                            VStack(alignment: .leading, spacing: 1) {
+                        HStack(spacing: 8) {
+                            VStack(alignment: .leading, spacing: 2) {
                                 Text(vm.name)
                                     .font(.caption.weight(.medium))
                                     .lineLimit(1)
-                                Text("\(vm.machineType) · \(vm.zone)")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
+                                HStack(spacing: 4) {
+                                    Text(vm.machineType)
+                                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(Color.primary.opacity(0.07), in: Capsule())
+                                    Text(vm.zone)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
                             }
                             Spacer()
                             if let startedAt = vm.startedAt {
@@ -40,11 +58,10 @@ struct ComputeSectionView: View {
                                     .foregroundStyle(.secondary)
                             }
                         }
+                        .padding(8)
+                        .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                     }
                 }
-                .padding(8)
-                .background(Color.secondary.opacity(0.08))
-                .clipShape(RoundedRectangle(cornerRadius: 6))
             }
 
             switch state {
@@ -56,14 +73,15 @@ struct ComputeSectionView: View {
             case .loading(let previous):
                 if let previous {
                     metricsRows(previous, staleWarning: nil)
-                        .opacity(0.75)
+                        .opacity(0.65)
                 } else {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
                         Text("Loading Compute operations...")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
+                    .padding(.vertical, 4)
                 }
 
             case .loaded(let snapshot):
@@ -73,7 +91,7 @@ struct ComputeSectionView: View {
                 metricsRows(snapshot, staleWarning: errorMessage)
 
             case .failed(let errorMessage, let reauthCommand):
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 8) {
                     Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
                         .font(.caption)
                         .foregroundStyle(.orange)
@@ -88,20 +106,21 @@ struct ComputeSectionView: View {
                 }
             }
         }
+        .modernCard()
     }
 
     @ViewBuilder
     private func metricsRows(_ snapshot: ComputeSnapshot, staleWarning: String?) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 5) {
             if let staleWarning {
-                Label("Stale data: \(staleWarning)", systemImage: "exclamationmark.triangle")
+                Label("Stale data: \(staleWarning)", systemImage: "exclamationmark.triangle.fill")
                     .font(.caption2)
                     .foregroundStyle(.orange)
                     .lineLimit(2)
             }
 
             metricRow(
-                label: "Completed VMs (\(selectedMonth.displayName))",
+                label: "Completed (\(selectedMonth.displayName))",
                 value: "\(snapshot.completedVMCount) (\(String(format: "%.1f", snapshot.completedMinutes)) min)"
             )
             metricRow(
@@ -109,10 +128,12 @@ struct ComputeSectionView: View {
                 value: String(format: "%.1f min (%.2f hrs)", snapshot.totalMinutes, snapshot.totalMinutes / 60.0)
             )
             metricRow(
-                label: String(format: "Est. Compute cost ($%.3f/hr)", snapshot.hourlyRateUSD),
+                label: String(format: "Est. Compute ($%.3f/hr)", snapshot.hourlyRateUSD),
                 value: MonitorStore.formatCurrency(snapshot.estimatedCostUSD, currency: "USD")
             )
         }
+        .padding(10)
+        .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
     private func metricRow(label: String, value: String) -> some View {
