@@ -62,11 +62,39 @@ public struct ProjectSpend: Identifiable, Hashable, Codable, Sendable {
     }
 }
 
-public struct CreditGrantConfig: Hashable, Codable, Sendable {
+public struct CreditItem: Identifiable, Hashable, Codable, Sendable {
+    public let id: String
+    public let name: String
+    public let type: String
     public let amount: Double
-    public let startDate: String
 
-    public init(amount: Double, startDate: String) throws {
+    public init(id: String, name: String, type: String, amount: Double) {
+        self.id = id
+        self.name = name
+        self.type = type
+        self.amount = amount
+    }
+}
+
+public struct CreditGrantConfig: Hashable, Codable, Sendable {
+    public let mode: CreditGrantMode
+    public let amount: Double
+    public let startDate: String?
+
+    private init(mode: CreditGrantMode, amount: Double, startDate: String?) {
+        self.mode = mode
+        self.amount = amount
+        self.startDate = startDate
+    }
+
+    public static func monthly(amount: Double) throws -> CreditGrantConfig {
+        guard amount > 0 else {
+            throw BigQueryValidationError.invalidCreditGrant
+        }
+        return CreditGrantConfig(mode: .monthly, amount: amount, startDate: nil)
+    }
+
+    public static func oneTime(amount: Double, startDate: String) throws -> CreditGrantConfig {
         let trimmed = startDate.trimmingCharacters(in: .whitespacesAndNewlines)
         let pattern = #"^\d{4}-\d{2}-\d{2}$"#
         guard amount > 0,
@@ -81,8 +109,7 @@ public struct CreditGrantConfig: Hashable, Codable, Sendable {
         guard formatter.date(from: trimmed) != nil else {
             throw BigQueryValidationError.invalidCreditGrant
         }
-        self.amount = amount
-        self.startDate = trimmed
+        return CreditGrantConfig(mode: .oneTime, amount: amount, startDate: trimmed)
     }
 }
 
@@ -90,17 +117,20 @@ public struct CreditBalance: Hashable, Codable, Sendable {
     public let grantAmount: Double
     public let creditsUsed: Double
     public let remainingAmount: Double
-    public let startDate: String
+    public let isMonthly: Bool
+    public let startDate: String?
 
     public init(
         grantAmount: Double,
         creditsUsed: Double,
         remainingAmount: Double,
-        startDate: String
+        isMonthly: Bool = false,
+        startDate: String? = nil
     ) {
         self.grantAmount = grantAmount
         self.creditsUsed = creditsUsed
         self.remainingAmount = remainingAmount
+        self.isMonthly = isMonthly
         self.startDate = startDate
     }
 }
@@ -111,6 +141,7 @@ public struct BillingSnapshot: Hashable, Codable, Sendable {
     public let grossCost: Double
     public let creditsTotal: Double
     public let totalNetCost: Double
+    public let creditItems: [CreditItem]
     public let creditBalance: CreditBalance?
     public let projects: [ProjectSpend]
     public let services: [ServiceSpend]
@@ -122,6 +153,7 @@ public struct BillingSnapshot: Hashable, Codable, Sendable {
         grossCost: Double? = nil,
         creditsTotal: Double = 0.0,
         totalNetCost: Double,
+        creditItems: [CreditItem] = [],
         creditBalance: CreditBalance? = nil,
         projects: [ProjectSpend],
         services: [ServiceSpend],
@@ -132,6 +164,7 @@ public struct BillingSnapshot: Hashable, Codable, Sendable {
         self.grossCost = grossCost ?? (totalNetCost - creditsTotal)
         self.creditsTotal = creditsTotal
         self.totalNetCost = totalNetCost
+        self.creditItems = creditItems
         self.creditBalance = creditBalance
         self.projects = projects
         self.services = services

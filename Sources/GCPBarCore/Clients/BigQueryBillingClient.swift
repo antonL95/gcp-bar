@@ -196,20 +196,163 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
             accessToken: accessToken
         )
 
-        async let creditBalanceTask: CreditBalance? = {
-            guard let creditGrant else { return nil }
-            return try await fetchCreditBalanceWithFallback(
+        async let oneTimeBalanceTask: CreditBalance? = {
+            guard let creditGrant,
+                  creditGrant.mode == .oneTime,
+                  let startDate = creditGrant.startDate else {
+                return nil
+            }
+            return try await fetchOneTimeCreditBalanceWithFallback(
                 encodedProject: encodedProject,
                 tableReference: tableReference,
-                grant: creditGrant,
+                amount: creditGrant.amount,
+                startDate: startDate,
                 accessToken: accessToken
             )
         }()
 
         let rows = try await monthlyRowsTask
-        let creditBalance = try await creditBalanceTask
+        let oneTimeBalance = try await oneTimeBalanceTask
 
-        return buildSnapshot(from: rows, month: month, creditBalance: creditBalance, fetchedAt: Date())
+        let preliminary = buildSnapshot(
+            from: rows,
+            month: month,
+            creditItems: [],
+            creditBalance: oneTimeBalance,
+            fetchedAt: Date()
+        )
+
+        let creditItems: [CreditItem]
+        if abs(preliminary.creditsTotal) > 0.0001 {
+            creditItems = (try? await fetchMonthlyCreditItemsWithFallback(
+                encodedProject: encodedProject,
+                tableReference: tableReference,
+                month: month,
+                accessToken: accessToken
+            )) ?? []
+        } else {
+            creditItems = []
+        }
+
+        let resolvedBalance: CreditBalance?
+        if let creditGrant, creditGrant.mode == .monthly {
+            let promoSum = creditItems
+                .filter { $0.type.uppercased() == "PROMOTION" }
+                .reduce(0.0) { $0 + $1.amount }
+            let rawUsed = promoSum < 0 ? -promoSum : max(0.0, -preliminary.creditsTotal)
+            let remaining = max(0.0, creditGrant.amount - rawUsed)
+            resolvedBalance = CreditBalance(
+                grantAmount: creditGrant.amount,
+                creditsUsed: rawUsed,
+                remainingAmount: remaining,
+                isMonthly: true,
+                startDate: nil
+            )
+        } else {
+            resolvedBalance = oneTimeBalance
+        }
+
+        return BillingSnapshot(
+            month: preliminary.month,
+            currency: preliminary.currency,
+            grossCost: preliminary.grossCost,
+            creditsTotal: preliminary.creditsTotal,
+            totalNetCost: preliminary.totalNetCost,
+            creditItems: creditItems,
+            creditBalance: resolvedBalance,
+            projects: preliminary.projects,
+            services: preliminary.services,
+            fetchedAt: preliminary.fetchedAt
+        )
+    }
+
+    private func fetchMonthlyCreditItemsWithFallback(
+        encodedProject: String,
+        tableReference: BigQueryTableReference,
+        month: YearMonth,
+        accessToken: String
+    ) async throws -> [CreditItem] {
+        let rows: [BigQueryQueryResponse.Row]
+        do {
+            rows = try await executeMonthlyCreditsQuery(
+                encodedProject: encodedProject,
+                tableReference: tableReference,
+                month: month,
+                usePartitionFilter: true,
+                accessToken: accessToken
+            )
+        } catch let error as GCPAPIError {
+            if case .httpStatus(400, let message) = error,
+               message.contains("_PARTITIONTIME") {
+                rows = try await executeMonthlyCreditsQuery(
+                    encodedProject: encodedProject,
+                    tableReference: tableReference,
+                    month: month,
+                    usePartitionFilter: false,
+                    accessToken: accessToken
+                )
+            } else {
+                throw error
+            }
+        }
+
+        return rows.compactMap { row -> CreditItem? in
+            guard row.f.count >= 3 else { return nil }
+            let name = row.f[0].v.flatMap { $0.isEmpty ? nil : $0 } ?? "Credit"
+            let type = row.f[1].v.flatMap { $0.isEmpty ? nil : $0 } ?? "OTHER"
+            let amount = row.f[2].v.flatMap(Double.init) ?? 0.0
+            guard abs(amount) > 0.0001 else { return nil }
+            return CreditItem(id: "\(type):\(name)", name: name, type: type, amount: amount)
+        }
+        .sorted { $0.amount < $1.amount }
+    }
+
+    private func executeMonthlyCreditsQuery(
+        encodedProject: String,
+        tableReference: BigQueryTableReference,
+        month: YearMonth,
+        usePartitionFilter: Bool,
+        accessToken: String
+    ) async throws -> [BigQueryQueryResponse.Row] {
+        let partitionStart = month.startDateUTC.addingTimeInterval(-3 * 86_400)
+        let isoFormatter = ISO8601DateFormatter()
+        isoFormatter.formatOptions = [.withInternetDateTime]
+
+        let partitionClause = usePartitionFilter
+            ? "\n  AND _PARTITIONTIME >= TIMESTAMP(@partition_start)"
+            : ""
+
+        let sql = """
+        SELECT
+          IFNULL(NULLIF(c.full_name, ''), IFNULL(NULLIF(c.name, ''), 'Credit')) AS credit_name,
+          IFNULL(c.type, 'OTHER') AS credit_type,
+          IFNULL(SUM(c.amount), 0) AS credit_amount
+        FROM \(tableReference.qualifiedSQLIdentifier), UNNEST(credits) AS c
+        WHERE invoice.month = @invoice_month\(partitionClause)
+        GROUP BY credit_name, credit_type
+        """
+
+        var queryParameters: [[String: Any]] = [
+            [
+                "name": "invoice_month",
+                "parameterType": ["type": "STRING"],
+                "parameterValue": ["value": month.invoiceMonth]
+            ]
+        ]
+        if usePartitionFilter {
+            queryParameters.append([
+                "name": "partition_start",
+                "parameterType": ["type": "STRING"],
+                "parameterValue": ["value": isoFormatter.string(from: partitionStart)]
+            ])
+        }
+
+        return try await runSQL(
+            encodedProject: encodedProject,
+            sql: sql,
+            queryParameters: queryParameters,
+            accessToken: accessToken
+        )
     }
 
     private func fetchMonthlyRowsWithFallback(
@@ -241,10 +384,11 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
         }
     }
 
-    private func fetchCreditBalanceWithFallback(
+    private func fetchOneTimeCreditBalanceWithFallback(
         encodedProject: String,
         tableReference: BigQueryTableReference,
-        grant: CreditGrantConfig,
+        amount: Double,
+        startDate: String,
         accessToken: String
     ) async throws -> CreditBalance {
         let rows: [BigQueryQueryResponse.Row]
@@ -252,7 +396,7 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
             rows = try await executeCreditGrantQuery(
                 encodedProject: encodedProject,
                 tableReference: tableReference,
-                grant: grant,
+                startDate: startDate,
                 usePartitionFilter: true,
                 accessToken: accessToken
             )
@@ -262,7 +406,7 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
                 rows = try await executeCreditGrantQuery(
                     encodedProject: encodedProject,
                     tableReference: tableReference,
-                    grant: grant,
+                    startDate: startDate,
                     usePartitionFilter: false,
                     accessToken: accessToken
                 )
@@ -273,12 +417,13 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
 
         let rawCredits = rows.first?.f.first?.v.flatMap(Double.init) ?? 0.0
         let creditsUsed = max(0.0, -rawCredits)
-        let remaining = max(0.0, grant.amount - creditsUsed)
+        let remaining = max(0.0, amount - creditsUsed)
         return CreditBalance(
-            grantAmount: grant.amount,
+            grantAmount: amount,
             creditsUsed: creditsUsed,
             remainingAmount: remaining,
-            startDate: grant.startDate
+            isMonthly: false,
+            startDate: startDate
         )
     }
 
@@ -339,11 +484,11 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
     private func executeCreditGrantQuery(
         encodedProject: String,
         tableReference: BigQueryTableReference,
-        grant: CreditGrantConfig,
+        startDate: String,
         usePartitionFilter: Bool,
         accessToken: String
     ) async throws -> [BigQueryQueryResponse.Row] {
-        let startTimestamp = "\(grant.startDate)T00:00:00Z"
+        let startTimestamp = "\(startDate)T00:00:00Z"
         let partitionClause = usePartitionFilter
             ? "\n  AND _PARTITIONTIME >= TIMESTAMP(@grant_start)"
             : ""
@@ -501,6 +646,7 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
     private func buildSnapshot(
         from rows: [BigQueryQueryResponse.Row],
         month: YearMonth,
+        creditItems: [CreditItem],
         creditBalance: CreditBalance?,
         fetchedAt: Date
     ) -> BillingSnapshot {
@@ -665,6 +811,7 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
             grossCost: grossCost,
             creditsTotal: creditsTotal,
             totalNetCost: totalNetCost,
+            creditItems: creditItems,
             creditBalance: creditBalance,
             projects: projects,
             services: services,

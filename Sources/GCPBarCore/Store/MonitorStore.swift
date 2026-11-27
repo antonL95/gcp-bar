@@ -486,10 +486,18 @@ public final class MonitorStore: ObservableObject {
         }
 
         let creditGrant: CreditGrantConfig?
-        if let amount = settings.creditGrantAmount,
-           let startDate = settings.creditGrantStartDate,
-           !startDate.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            creditGrant = try? CreditGrantConfig(amount: amount, startDate: startDate)
+        if let amount = settings.creditGrantAmount, amount > 0 {
+            switch settings.creditGrantMode {
+            case .monthly:
+                creditGrant = try? CreditGrantConfig.monthly(amount: amount)
+            case .oneTime:
+                if let startDate = settings.creditGrantStartDate,
+                   !startDate.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    creditGrant = try? CreditGrantConfig.oneTime(amount: amount, startDate: startDate)
+                } else {
+                    creditGrant = nil
+                }
+            }
         } else {
             creditGrant = nil
         }

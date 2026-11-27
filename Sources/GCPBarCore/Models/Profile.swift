@@ -30,12 +30,18 @@ public struct Profile: Identifiable, Hashable, Codable, Sendable {
     }
 }
 
+public enum CreditGrantMode: String, CaseIterable, Codable, Hashable, Sendable {
+    case monthly = "Monthly"
+    case oneTime = "One-time"
+}
+
 public struct ProfileSettings: Hashable, Codable, Sendable {
     public var bigQueryTable: String?
     public var bigQueryQueryProjectID: String?
     public var vmNamePrefix: String
     public var estimatedHourlyRateUSD: Double
     public var authModeOverride: AuthMode?
+    public var creditGrantMode: CreditGrantMode
     public var creditGrantAmount: Double?
     public var creditGrantStartDate: String?
 
@@ -45,6 +51,7 @@ public struct ProfileSettings: Hashable, Codable, Sendable {
         vmNamePrefix: String = "",
         estimatedHourlyRateUSD: Double = 0.059,
         authModeOverride: AuthMode? = nil,
+        creditGrantMode: CreditGrantMode = .monthly,
         creditGrantAmount: Double? = nil,
         creditGrantStartDate: String? = nil
     ) {
@@ -53,6 +60,7 @@ public struct ProfileSettings: Hashable, Codable, Sendable {
         self.vmNamePrefix = vmNamePrefix
         self.estimatedHourlyRateUSD = estimatedHourlyRateUSD
         self.authModeOverride = authModeOverride
+        self.creditGrantMode = creditGrantMode
         self.creditGrantAmount = creditGrantAmount
         self.creditGrantStartDate = creditGrantStartDate
     }
@@ -66,6 +74,13 @@ public struct ProfileSettings: Hashable, Codable, Sendable {
         authModeOverride = try container.decodeIfPresent(AuthMode.self, forKey: .authModeOverride)
         creditGrantAmount = try container.decodeIfPresent(Double.self, forKey: .creditGrantAmount)
         creditGrantStartDate = try container.decodeIfPresent(String.self, forKey: .creditGrantStartDate)
+        if let decodedMode = try container.decodeIfPresent(CreditGrantMode.self, forKey: .creditGrantMode) {
+            creditGrantMode = decodedMode
+        } else if let startDate = creditGrantStartDate, !startDate.isEmpty {
+            creditGrantMode = .oneTime
+        } else {
+            creditGrantMode = .monthly
+        }
     }
 }
 

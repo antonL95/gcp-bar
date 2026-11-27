@@ -135,7 +135,7 @@ final class BigQueryBillingClientTests: XCTestCase {
         XCTAssertEqual(snapshot.services.first?.usage, UsageQuantity(amount: 120.5, unit: "seconds"))
 
         let requests = await http.requests
-        XCTAssertEqual(requests.count, 1)
+        XCTAssertEqual(requests.count, 2)
         XCTAssertEqual(
             requests[0].url?.absoluteString,
             "https://bigquery.googleapis.com/bigquery/v2/projects/query-proj/queries"
@@ -195,7 +195,7 @@ final class BigQueryBillingClientTests: XCTestCase {
         let client = BigQueryBillingClient(httpClient: http)
         let table = try BigQueryTableReference(rawValue: "billing-proj.billing_export.gcp_billing_export_v1_123456")
         let month = try XCTUnwrap(YearMonth(isoString: "2026-11"))
-        let grant = try CreditGrantConfig(amount: 300.0, startDate: "2026-10-01")
+        let grant = try CreditGrantConfig.oneTime(amount: 300.0, startDate: "2026-10-01")
 
         let snapshot = try await client.fetchMonthlyBilling(
             tableReference: table,
@@ -213,8 +213,75 @@ final class BigQueryBillingClientTests: XCTestCase {
         XCTAssertEqual(balance.creditsUsed, 42.50, accuracy: 0.001)
         XCTAssertEqual(balance.remainingAmount, 257.50, accuracy: 0.001)
         XCTAssertEqual(balance.startDate, "2026-10-01")
+        XCTAssertFalse(balance.isMonthly)
         XCTAssertEqual(snapshot.projects[0].grossCost, 12.00, accuracy: 0.001)
         XCTAssertEqual(snapshot.services[0].grossCost, 12.00, accuracy: 0.001)
+    }
+
+    func testFetchesCreditBreakdownAndComputesMonthlyRecurringCreditBalance() async throws {
+        let monthlyJSON = """
+        {
+          "jobComplete": true,
+          "rows": [
+            {
+              "f": [
+                { "v": "proj-a" },
+                { "v": "Alpha" },
+                { "v": "Compute Engine" },
+                { "v": "USD" },
+                { "v": "8.50" },
+                { "v": "-8.50" },
+                { "v": "0.00" },
+                { "v": "60" },
+                { "v": "seconds" }
+              ]
+            }
+          ]
+        }
+        """
+        let creditsBreakdownJSON = """
+        {
+          "jobComplete": true,
+          "rows": [
+            { "f": [{ "v": "Google AI Pro Monthly Credit" }, { "v": "PROMOTION" }, { "v": "-6.50" }] },
+            { "f": [{ "v": "Free Tier" }, { "v": "FREE_TIER" }, { "v": "-2.00" }] }
+          ]
+        }
+        """
+
+        let http = StubHTTPClient { request in
+            let body = String(data: request.httpBody ?? Data(), encoding: .utf8) ?? ""
+            if body.contains("credit_type") {
+                return HTTPResponse(statusCode: 200, data: Data(creditsBreakdownJSON.utf8))
+            }
+            return HTTPResponse(statusCode: 200, data: Data(monthlyJSON.utf8))
+        }
+
+        let client = BigQueryBillingClient(httpClient: http)
+        let table = try BigQueryTableReference(rawValue: "billing-proj.billing_export.gcp_billing_export_v1_123456")
+        let month = try XCTUnwrap(YearMonth(isoString: "2026-11"))
+        let grant = try CreditGrantConfig.monthly(amount: 10.0)
+
+        let snapshot = try await client.fetchMonthlyBilling(
+            tableReference: table,
+            queryProjectID: "query-proj",
+            month: month,
+            creditGrant: grant,
+            accessToken: "ya29.token"
+        )
+
+        XCTAssertEqual(snapshot.creditItems.count, 2)
+        XCTAssertEqual(snapshot.creditItems[0].name, "Google AI Pro Monthly Credit")
+        XCTAssertEqual(snapshot.creditItems[0].type, "PROMOTION")
+        XCTAssertEqual(snapshot.creditItems[0].amount, -6.50, accuracy: 0.001)
+        XCTAssertEqual(snapshot.creditItems[1].name, "Free Tier")
+
+        let balance = try XCTUnwrap(snapshot.creditBalance)
+        XCTAssertTrue(balance.isMonthly)
+        XCTAssertNil(balance.startDate)
+        XCTAssertEqual(balance.grantAmount, 10.0, accuracy: 0.001)
+        XCTAssertEqual(balance.creditsUsed, 6.50, accuracy: 0.001)
+        XCTAssertEqual(balance.remainingAmount, 3.50, accuracy: 0.001)
     }
 
     func testAutoDiscoversBillingExportTableAcrossAccessibleProjects() async throws {

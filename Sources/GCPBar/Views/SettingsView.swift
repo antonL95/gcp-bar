@@ -8,6 +8,7 @@ struct SettingsView: View {
     @ObservedObject var store: MonitorStore
     @State private var bigQueryTable = ""
     @State private var bigQueryQueryProjectID = ""
+    @State private var creditGrantMode: CreditGrantMode = .monthly
     @State private var creditGrantAmountString = ""
     @State private var creditGrantStartDate = ""
     @State private var vmNamePrefix = ""
@@ -93,10 +94,36 @@ struct SettingsView: View {
                 }
 
                 Section("Credits Tracker (optional)") {
-                    TextField("Starting Credit Grant (e.g. 300)", text: $creditGrantAmountString)
+                    Picker("Credit Type", selection: $creditGrantMode) {
+                        ForEach(CreditGrantMode.allCases, id: \.self) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    HStack {
+                        TextField(
+                            creditGrantMode == .monthly
+                                ? "Monthly Allowance (e.g. 10 or 100)"
+                                : "Starting Credit Grant (e.g. 300)",
+                            text: $creditGrantAmountString
+                        )
                         .textFieldStyle(.roundedBorder)
-                    TextField("Grant Start Date (YYYY-MM-DD)", text: $creditGrantStartDate)
-                        .textFieldStyle(.roundedBorder)
+
+                        if creditGrantMode == .monthly {
+                            Button("$10") { creditGrantAmountString = "10.00" }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            Button("$100") { creditGrantAmountString = "100.00" }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                        }
+                    }
+
+                    if creditGrantMode == .oneTime {
+                        TextField("Grant Start Date (YYYY-MM-DD)", text: $creditGrantStartDate)
+                            .textFieldStyle(.roundedBorder)
+                    }
                 }
 
                 Section("Compute Engine Estimator") {
@@ -199,6 +226,7 @@ struct SettingsView: View {
         let profileSettings = store.activeProfileSettings
         bigQueryTable = profileSettings.bigQueryTable ?? ""
         bigQueryQueryProjectID = profileSettings.bigQueryQueryProjectID ?? ""
+        creditGrantMode = profileSettings.creditGrantMode
         creditGrantAmountString = profileSettings.creditGrantAmount.map { String(format: "%.2f", $0) } ?? ""
         creditGrantStartDate = profileSettings.creditGrantStartDate ?? ""
         vmNamePrefix = profileSettings.vmNamePrefix
@@ -236,20 +264,26 @@ struct SettingsView: View {
         var parsedGrantAmount: Double?
         var parsedGrantStart: String?
 
-        if !trimmedGrantAmount.isEmpty || !trimmedGrantStart.isEmpty {
+        if !trimmedGrantAmount.isEmpty || (creditGrantMode == .oneTime && !trimmedGrantStart.isEmpty) {
             guard let amount = Double(trimmedGrantAmount), amount > 0 else {
-                errorMessage = "Credit grant amount must be a positive number."
+                errorMessage = "Credit allowance must be a positive number."
                 statusMessage = nil
                 return
             }
-            do {
-                let validated = try CreditGrantConfig(amount: amount, startDate: trimmedGrantStart)
-                parsedGrantAmount = validated.amount
-                parsedGrantStart = validated.startDate
-            } catch {
-                errorMessage = "Grant start date must be a valid YYYY-MM-DD date."
-                statusMessage = nil
-                return
+            switch creditGrantMode {
+            case .monthly:
+                parsedGrantAmount = amount
+                parsedGrantStart = nil
+            case .oneTime:
+                do {
+                    let validated = try CreditGrantConfig.oneTime(amount: amount, startDate: trimmedGrantStart)
+                    parsedGrantAmount = validated.amount
+                    parsedGrantStart = validated.startDate
+                } catch {
+                    errorMessage = "Grant start date must be a valid YYYY-MM-DD date."
+                    statusMessage = nil
+                    return
+                }
             }
         }
 
@@ -257,6 +291,7 @@ struct SettingsView: View {
         var settings = store.activeProfileSettings
         settings.bigQueryTable = trimmedTable.isEmpty ? nil : trimmedTable
         settings.bigQueryQueryProjectID = trimmedQueryProject.isEmpty ? nil : trimmedQueryProject
+        settings.creditGrantMode = creditGrantMode
         settings.creditGrantAmount = parsedGrantAmount
         settings.creditGrantStartDate = parsedGrantStart
         settings.vmNamePrefix = vmNamePrefix.trimmingCharacters(in: .whitespacesAndNewlines)

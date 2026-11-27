@@ -112,11 +112,28 @@ struct BillingSectionView: View {
                         .foregroundStyle(snapshot.creditsTotal < 0 ? Color.green : Color.secondary)
                 }
 
+                if !snapshot.creditItems.isEmpty {
+                    ForEach(snapshot.creditItems) { credit in
+                        HStack {
+                            Text(credit.name)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .padding(.leading, 8)
+                            Spacer()
+                            Text(MonitorStore.formatCurrency(credit.amount, currency: snapshot.currency))
+                                .font(.caption2)
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+
                 if let balance = snapshot.creditBalance {
                     Divider()
                         .padding(.vertical, 2)
                     HStack {
-                        Text("Est. credits left")
+                        Text(balance.isMonthly ? "Monthly credits left" : "Est. credits left")
                             .font(.caption.weight(.medium))
                         Spacer()
                         Text("\(MonitorStore.formatCurrency(balance.remainingAmount, currency: snapshot.currency)) / \(MonitorStore.formatCurrency(balance.grantAmount, currency: snapshot.currency))")
@@ -129,9 +146,15 @@ struct BillingSectionView: View {
                         total: max(balance.grantAmount, 0.01)
                     )
                     .controlSize(.small)
-                    Text("Used \(MonitorStore.formatCurrency(balance.creditsUsed, currency: snapshot.currency)) since \(balance.startDate)")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                    if balance.isMonthly {
+                        Text("Used \(MonitorStore.formatCurrency(balance.creditsUsed, currency: snapshot.currency)) this month (resets monthly)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    } else if let startDate = balance.startDate {
+                        Text("Used \(MonitorStore.formatCurrency(balance.creditsUsed, currency: snapshot.currency)) since \(startDate)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
             .padding(8)
