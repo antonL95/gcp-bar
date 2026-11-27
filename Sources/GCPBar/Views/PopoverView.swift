@@ -37,7 +37,7 @@ struct PopoverView: View {
                     .padding(14)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .frame(minHeight: 240, idealHeight: 380, maxHeight: 500)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
 
             Divider()
@@ -45,6 +45,11 @@ struct PopoverView: View {
             footerBar
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)
+        }
+        .onAppear {
+            if case .idle = store.currentMonthCompute {
+                Task { await store.refreshNow() }
+            }
         }
     }
 

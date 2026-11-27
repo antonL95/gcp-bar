@@ -18,7 +18,7 @@ struct GCPBarApp: App {
     var body: some Scene {
         MenuBarExtra {
             PopoverView(store: store)
-                .frame(width: 340)
+                .frame(width: 360, height: 460)
         } label: {
             HStack(spacing: 4) {
                 Image(systemName: store.menuBarNeedsAttention ? "exclamationmark.triangle.fill" : "cloud.fill")
