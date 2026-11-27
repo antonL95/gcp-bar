@@ -1,0 +1,177 @@
+import XCTest
+@testable import GCPBarCore
+
+private actor StubHTTPClient: HTTPClient {
+    var handler: @Sendable (URLRequest) throws -> HTTPResponse
+    private(set) var requests: [URLRequest] = []
+
+    init(handler: @escaping @Sendable (URLRequest) throws -> HTTPResponse) {
+        self.handler = handler
+    }
+
+    func send(_ request: URLRequest) async throws -> HTTPResponse {
+        requests.append(request)
+        return try handler(request)
+    }
+}
+
+final class BigQueryBillingClientTests: XCTestCase {
+    func testInvalidTableReferenceRejectedBeforeNetworkCall() async throws {
+        let invalidInputs = [
+            "bad-table",
+            "only.two",
+            "a.b; DROP TABLE x",
+            "proj.ds.`tbl`",
+            ""
+        ]
+
+        for raw in invalidInputs {
+            XCTAssertThrowsError(try BigQueryTableReference(rawValue: raw)) { error in
+                guard case BigQueryValidationError.invalidTableReference = error else {
+                    XCTFail("Expected invalidTableReference for \(raw), got \(error)")
+                    return
+                }
+            }
+        }
+    }
+
+    func testWholeAccountBreakdownWithProjectsServicesAndNullProjectCredits() async throws {
+        let responseJSON = """
+        {
+          "jobComplete": true,
+          "rows": [
+            {
+              "f": [
+                { "v": "proj-a" },
+                { "v": "Project Alpha" },
+                { "v": "Compute Engine" },
+                { "v": "USD" },
+                { "v": "8.10" },
+                { "v": "120.5" },
+                { "v": "seconds" }
+              ]
+            },
+            {
+              "f": [
+                { "v": "proj-a" },
+                { "v": "Project Alpha" },
+                { "v": "Cloud Run" },
+                { "v": "USD" },
+                { "v": "4.05" },
+                { "v": "50000" },
+                { "v": "requests" }
+              ]
+            },
+            {
+              "f": [
+                { "v": "proj-b" },
+                { "v": "Project Beta" },
+                { "v": "Cloud Storage" },
+                { "v": "USD" },
+                { "v": "2.17" },
+                { "v": "12.0" },
+                { "v": "byte-seconds" }
+              ]
+            },
+            {
+              "f": [
+                { "v": null },
+                { "v": null },
+                { "v": "Account Credits" },
+                { "v": "USD" },
+                { "v": "-1.50" },
+                { "v": "0" },
+                { "v": null }
+              ]
+            }
+          ]
+        }
+        """
+
+        let http = StubHTTPClient { _ in
+            HTTPResponse(statusCode: 200, data: Data(responseJSON.utf8))
+        }
+        let client = BigQueryBillingClient(httpClient: http)
+        let table = try BigQueryTableReference(rawValue: "billing-proj.billing_export.gcp_billing_export_v1_0149B2")
+        let month = try XCTUnwrap(YearMonth(isoString: "2026-11"))
+
+        let snapshot = try await client.fetchMonthlyBilling(
+            tableReference: table,
+            queryProjectID: "query-proj",
+            month: month,
+            accessToken: "ya29.token"
+        )
+
+        XCTAssertEqual(snapshot.currency, "USD")
+        XCTAssertEqual(snapshot.totalNetCost, 12.82, accuracy: 0.001)
+        XCTAssertEqual(snapshot.projects.count, 3)
+
+        XCTAssertEqual(snapshot.projects[0].projectID, "proj-a")
+        XCTAssertEqual(snapshot.projects[0].projectName, "Project Alpha")
+        XCTAssertEqual(snapshot.projects[0].netCost, 12.15, accuracy: 0.001)
+        XCTAssertEqual(snapshot.projects[0].services.count, 2)
+
+        XCTAssertEqual(snapshot.projects[1].projectID, "proj-b")
+        XCTAssertEqual(snapshot.projects[1].netCost, 2.17, accuracy: 0.001)
+
+        XCTAssertNil(snapshot.projects[2].projectID)
+        XCTAssertEqual(snapshot.projects[2].projectName, "Account Credits & Adjustments")
+        XCTAssertEqual(snapshot.projects[2].netCost, -1.50, accuracy: 0.001)
+
+        XCTAssertEqual(snapshot.services.first?.serviceName, "Compute Engine")
+        XCTAssertEqual(snapshot.services.first?.netCost ?? 0, 8.10, accuracy: 0.001)
+        XCTAssertEqual(snapshot.services.first?.usage, UsageQuantity(amount: 120.5, unit: "seconds"))
+
+        let requests = await http.requests
+        XCTAssertEqual(requests.count, 1)
+        XCTAssertEqual(
+            requests[0].url?.absoluteString,
+            "https://bigquery.googleapis.com/bigquery/v2/projects/query-proj/queries"
+        )
+        XCTAssertEqual(requests[0].value(forHTTPHeaderField: "Authorization"), "Bearer ya29.token")
+
+        let bodyObject = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: try XCTUnwrap(requests[0].httpBody)) as? [String: Any]
+        )
+        XCTAssertEqual(bodyObject["useLegacySql"] as? Bool, false)
+        let query = try XCTUnwrap(bodyObject["query"] as? String)
+        XCTAssertTrue(query.contains("`billing-proj.billing_export.gcp_billing_export_v1_0149B2`"))
+        XCTAssertTrue(query.contains("invoice.month = @invoice_month"))
+        XCTAssertTrue(query.contains("usage_start_time >="))
+    }
+
+    func testForbiddenAndNotFoundErrorMapping() async throws {
+        let month = try XCTUnwrap(YearMonth(isoString: "2026-11"))
+        let table = try BigQueryTableReference(rawValue: "p.d.t")
+
+        let forbiddenClient = BigQueryBillingClient(httpClient: StubHTTPClient { _ in
+            HTTPResponse(statusCode: 403, data: Data(#"{"error":{"message":"Access Denied"}}"#.utf8))
+        })
+        do {
+            _ = try await forbiddenClient.fetchMonthlyBilling(
+                tableReference: table,
+                queryProjectID: "p",
+                month: month,
+                accessToken: "t"
+            )
+            XCTFail("Expected forbidden")
+        } catch let error as GCPAPIError {
+            XCTAssertEqual(error, .forbidden("Access Denied"))
+        }
+
+        let notFoundClient = BigQueryBillingClient(httpClient: StubHTTPClient { _ in
+            HTTPResponse(statusCode: 404, data: Data(#"{"error":{"message":"Not found: Table p:d.t"}}"#.utf8))
+        })
+        do {
+            _ = try await notFoundClient.fetchMonthlyBilling(
+                tableReference: table,
+                queryProjectID: "p",
+                month: month,
+                accessToken: "t"
+            )
+            XCTFail("Expected notFound")
+        } catch let error as GCPAPIError {
+            XCTAssertEqual(error, .notFound("Not found: Table p:d.t"))
+        }
+    }
+}
