@@ -18,12 +18,20 @@ public struct UsageQuantity: Hashable, Codable, Sendable {
 public struct ServiceSpend: Identifiable, Hashable, Codable, Sendable {
     public let id: String
     public let serviceName: String
+    public let grossCost: Double
     public let netCost: Double
     public let usage: UsageQuantity?
 
-    public init(id: String, serviceName: String, netCost: Double, usage: UsageQuantity? = nil) {
+    public init(
+        id: String,
+        serviceName: String,
+        grossCost: Double? = nil,
+        netCost: Double,
+        usage: UsageQuantity? = nil
+    ) {
         self.id = id
         self.serviceName = serviceName
+        self.grossCost = grossCost ?? netCost
         self.netCost = netCost
         self.usage = usage
     }
@@ -33,6 +41,7 @@ public struct ProjectSpend: Identifiable, Hashable, Codable, Sendable {
     public let id: String
     public let projectID: String?
     public let projectName: String
+    public let grossCost: Double
     public let netCost: Double
     public let services: [ServiceSpend]
 
@@ -40,12 +49,14 @@ public struct ProjectSpend: Identifiable, Hashable, Codable, Sendable {
         id: String,
         projectID: String?,
         projectName: String,
+        grossCost: Double? = nil,
         netCost: Double,
         services: [ServiceSpend]
     ) {
         self.id = id
         self.projectID = projectID
         self.projectName = projectName
+        self.grossCost = grossCost ?? netCost
         self.netCost = netCost
         self.services = services
     }

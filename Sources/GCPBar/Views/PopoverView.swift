@@ -35,8 +35,9 @@ struct PopoverView: View {
                         )
                     }
                     .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .frame(maxHeight: 420)
+                .frame(minHeight: 240, idealHeight: 380, maxHeight: 500)
             }
 
             Divider()

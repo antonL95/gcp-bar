@@ -213,6 +213,47 @@ final class BigQueryBillingClientTests: XCTestCase {
         XCTAssertEqual(balance.creditsUsed, 42.50, accuracy: 0.001)
         XCTAssertEqual(balance.remainingAmount, 257.50, accuracy: 0.001)
         XCTAssertEqual(balance.startDate, "2026-10-01")
+        XCTAssertEqual(snapshot.projects[0].grossCost, 12.00, accuracy: 0.001)
+        XCTAssertEqual(snapshot.services[0].grossCost, 12.00, accuracy: 0.001)
+    }
+
+    func testAutoDiscoversBillingExportTableAcrossAccessibleProjects() async throws {
+        let http = StubHTTPClient { request in
+            let url = request.url?.absoluteString ?? ""
+            if url.hasSuffix("/projects/proj-a/datasets") {
+                return HTTPResponse(statusCode: 200, data: Data(#"{"datasets":[]}"#.utf8))
+            }
+            if url.hasSuffix("/bigquery/v2/projects") {
+                return HTTPResponse(
+                    statusCode: 200,
+                    data: Data(#"{"projects":[{"id":"proj-a"},{"id":"billing-proj"}]}"#.utf8)
+                )
+            }
+            if url.hasSuffix("/projects/billing-proj/datasets") {
+                return HTTPResponse(
+                    statusCode: 200,
+                    data: Data(#"{"datasets":[{"datasetReference":{"projectId":"billing-proj","datasetId":"billing_export"}}]}"#.utf8)
+                )
+            }
+            if url.hasSuffix("/projects/billing-proj/datasets/billing_export/tables") {
+                return HTTPResponse(
+                    statusCode: 200,
+                    data: Data(#"{"tables":[{"tableReference":{"projectId":"billing-proj","datasetId":"billing_export","tableId":"gcp_billing_export_v1_123456"}}]}"#.utf8)
+                )
+            }
+            return HTTPResponse(statusCode: 404, data: Data())
+        }
+
+        let client = BigQueryBillingClient(httpClient: http)
+        let discovered = try await client.discoverBillingExportTable(
+            preferredProjectID: "proj-a",
+            accessToken: "ya29.token"
+        )
+
+        XCTAssertEqual(
+            discovered,
+            try BigQueryTableReference(rawValue: "billing-proj.billing_export.gcp_billing_export_v1_123456")
+        )
     }
 
     func testPollsUntilJobCompleteAndPaginatesRows() async throws {

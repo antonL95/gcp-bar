@@ -31,6 +31,11 @@ public struct BigQueryTableReference: Equatable, Sendable {
 }
 
 public protocol BigQueryBillingFetching: Sendable {
+    func discoverBillingExportTable(
+        preferredProjectID: String,
+        accessToken: String
+    ) async throws -> BigQueryTableReference?
+
     func fetchMonthlyBilling(
         tableReference: BigQueryTableReference,
         queryProjectID: String,
@@ -62,6 +67,117 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
 
     public init(httpClient: HTTPClient = URLSessionHTTPClient()) {
         self.httpClient = httpClient
+    }
+
+    public func discoverBillingExportTable(
+        preferredProjectID: String,
+        accessToken: String
+    ) async throws -> BigQueryTableReference? {
+        if let found = try await scanProjectForBillingExportTable(
+            projectID: preferredProjectID,
+            accessToken: accessToken
+        ) {
+            return found
+        }
+
+        let accessibleProjects = try await listAccessibleProjects(accessToken: accessToken)
+        for projectID in accessibleProjects.prefix(10) where projectID != preferredProjectID {
+            if let found = try? await scanProjectForBillingExportTable(
+                projectID: projectID,
+                accessToken: accessToken
+            ) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    private func listAccessibleProjects(accessToken: String) async throws -> [String] {
+        guard let url = URL(string: "https://bigquery.googleapis.com/bigquery/v2/projects") else {
+            return []
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+
+        let response = try await httpClient.send(request)
+        if let apiError = GCPAPIError.from(response: response) {
+            if case .unauthorized = apiError {
+                throw apiError
+            }
+            return []
+        }
+
+        let decoded = try JSONDecoder().decode(BigQueryProjectsResponse.self, from: response.data)
+        return (decoded.projects ?? []).compactMap { $0.id }
+    }
+
+    private func scanProjectForBillingExportTable(
+        projectID: String,
+        accessToken: String
+    ) async throws -> BigQueryTableReference? {
+        let encodedProject = try Self.validatedProjectPathSegment(projectID)
+        guard let datasetsURL = URL(
+            string: "https://bigquery.googleapis.com/bigquery/v2/projects/\(encodedProject)/datasets"
+        ) else {
+            return nil
+        }
+
+        var datasetsRequest = URLRequest(url: datasetsURL)
+        datasetsRequest.httpMethod = "GET"
+        datasetsRequest.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+
+        let datasetsResponse = try await httpClient.send(datasetsRequest)
+        if let apiError = GCPAPIError.from(response: datasetsResponse) {
+            if case .unauthorized = apiError {
+                throw apiError
+            }
+            return nil
+        }
+
+        let datasetsDecoded = try JSONDecoder().decode(BigQueryDatasetsResponse.self, from: datasetsResponse.data)
+        let allowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))
+        var standardFallback: BigQueryTableReference?
+
+        for dataset in datasetsDecoded.datasets ?? [] {
+            let dsProject = dataset.datasetReference.projectId ?? projectID
+            let dsID = dataset.datasetReference.datasetId
+            guard let encodedDSProject = try? Self.validatedProjectPathSegment(dsProject),
+                  let encodedDSID = dsID.addingPercentEncoding(withAllowedCharacters: allowed),
+                  let tablesURL = URL(
+                    string: "https://bigquery.googleapis.com/bigquery/v2/projects/\(encodedDSProject)/datasets/\(encodedDSID)/tables"
+                  ) else {
+                continue
+            }
+
+            var tablesRequest = URLRequest(url: tablesURL)
+            tablesRequest.httpMethod = "GET"
+            tablesRequest.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+
+            let tablesResponse = try await httpClient.send(tablesRequest)
+            guard (200...299).contains(tablesResponse.statusCode),
+                  let tablesDecoded = try? JSONDecoder().decode(BigQueryTablesResponse.self, from: tablesResponse.data) else {
+                continue
+            }
+
+            for table in tablesDecoded.tables ?? [] {
+                let tableID = table.tableReference.tableId
+                let tProject = table.tableReference.projectId ?? dsProject
+                let tDataset = table.tableReference.datasetId ?? dsID
+                let raw = "\(tProject).\(tDataset).\(tableID)"
+                guard let ref = try? BigQueryTableReference(rawValue: raw) else {
+                    continue
+                }
+                if tableID.hasPrefix("gcp_billing_export_resource_v1_") {
+                    return ref
+                }
+                if tableID.hasPrefix("gcp_billing_export_v1_") && standardFallback == nil {
+                    standardFallback = ref
+                }
+            }
+        }
+
+        return standardFallback
     }
 
     public func fetchMonthlyBilling(
@@ -395,6 +511,7 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
 
         struct ServiceAccumulator {
             var serviceName: String
+            var grossCost: Double
             var netCost: Double
             var usageByUnit: [String: (amount: Double, cost: Double)]
         }
@@ -402,6 +519,7 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
         struct ProjectAccumulator {
             let projectID: String?
             var projectName: String
+            var grossCost: Double
             var netCost: Double
             var services: [String: ServiceAccumulator]
         }
@@ -438,33 +556,39 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
             var projectEntry = projectMap[projectKey] ?? ProjectAccumulator(
                 projectID: projectID,
                 projectName: displayProjectName,
+                grossCost: 0.0,
                 netCost: 0.0,
                 services: [:]
             )
+            projectEntry.grossCost += rowGross
             projectEntry.netCost += netCost
 
             var projectService = projectEntry.services[serviceName] ?? ServiceAccumulator(
                 serviceName: serviceName,
+                grossCost: 0.0,
                 netCost: 0.0,
                 usageByUnit: [:]
             )
+            projectService.grossCost += rowGross
             projectService.netCost += netCost
             if let usageUnit, !usageUnit.isEmpty, usageAmount > 0 {
                 let existing = projectService.usageByUnit[usageUnit] ?? (0.0, 0.0)
-                projectService.usageByUnit[usageUnit] = (existing.amount + usageAmount, existing.cost + abs(netCost))
+                projectService.usageByUnit[usageUnit] = (existing.amount + usageAmount, existing.cost + max(abs(netCost), abs(rowGross)))
             }
             projectEntry.services[serviceName] = projectService
             projectMap[projectKey] = projectEntry
 
             var globalService = serviceMap[serviceName] ?? ServiceAccumulator(
                 serviceName: serviceName,
+                grossCost: 0.0,
                 netCost: 0.0,
                 usageByUnit: [:]
             )
+            globalService.grossCost += rowGross
             globalService.netCost += netCost
             if let usageUnit, !usageUnit.isEmpty, usageAmount > 0 {
                 let existing = globalService.usageByUnit[usageUnit] ?? (0.0, 0.0)
-                globalService.usageByUnit[usageUnit] = (existing.amount + usageAmount, existing.cost + abs(netCost))
+                globalService.usageByUnit[usageUnit] = (existing.amount + usageAmount, existing.cost + max(abs(netCost), abs(rowGross)))
             }
             serviceMap[serviceName] = globalService
         }
@@ -479,7 +603,7 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
 
         let projects: [ProjectSpend] = projectMap
             .compactMap { key, entry -> ProjectSpend? in
-                if entry.projectID == nil && abs(entry.netCost) < 0.0001 {
+                if entry.projectID == nil && abs(entry.netCost) < 0.0001 && abs(entry.grossCost) < 0.0001 {
                     return nil
                 }
                 let childServices = entry.services.values
@@ -487,16 +611,23 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
                         ServiceSpend(
                             id: "\(key):\(svc.serviceName)",
                             serviceName: svc.serviceName,
+                            grossCost: svc.grossCost,
                             netCost: svc.netCost,
                             usage: primaryUsage(from: svc.usageByUnit)
                         )
                     }
-                    .sorted { $0.netCost > $1.netCost }
+                    .sorted {
+                        if abs($0.netCost - $1.netCost) > 0.0001 {
+                            return $0.netCost > $1.netCost
+                        }
+                        return $0.grossCost > $1.grossCost
+                    }
 
                 return ProjectSpend(
                     id: key,
                     projectID: entry.projectID,
                     projectName: entry.projectName,
+                    grossCost: entry.grossCost,
                     netCost: entry.netCost,
                     services: childServices
                 )
@@ -505,7 +636,10 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
                 if (lhs.projectID == nil) != (rhs.projectID == nil) {
                     return lhs.projectID != nil
                 }
-                return lhs.netCost > rhs.netCost
+                if abs(lhs.netCost - rhs.netCost) > 0.0001 {
+                    return lhs.netCost > rhs.netCost
+                }
+                return lhs.grossCost > rhs.grossCost
             }
 
         let services: [ServiceSpend] = serviceMap.values
@@ -513,11 +647,17 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
                 ServiceSpend(
                     id: svc.serviceName,
                     serviceName: svc.serviceName,
+                    grossCost: svc.grossCost,
                     netCost: svc.netCost,
                     usage: primaryUsage(from: svc.usageByUnit)
                 )
             }
-            .sorted { $0.netCost > $1.netCost }
+            .sorted {
+                if abs($0.netCost - $1.netCost) > 0.0001 {
+                    return $0.netCost > $1.netCost
+                }
+                return $0.grossCost > $1.grossCost
+            }
 
         return BillingSnapshot(
             month: month,
@@ -561,5 +701,35 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
         let pageToken: String?
         let errors: [JobError]?
         let rows: [Row]?
+    }
+
+    private struct BigQueryProjectsResponse: Decodable {
+        struct ProjectItem: Decodable {
+            let id: String?
+        }
+        let projects: [ProjectItem]?
+    }
+
+    private struct BigQueryDatasetsResponse: Decodable {
+        struct DatasetItem: Decodable {
+            struct Reference: Decodable {
+                let projectId: String?
+                let datasetId: String
+            }
+            let datasetReference: Reference
+        }
+        let datasets: [DatasetItem]?
+    }
+
+    private struct BigQueryTablesResponse: Decodable {
+        struct TableItem: Decodable {
+            struct Reference: Decodable {
+                let projectId: String?
+                let datasetId: String?
+                let tableId: String
+            }
+            let tableReference: Reference
+        }
+        let tables: [TableItem]?
     }
 }

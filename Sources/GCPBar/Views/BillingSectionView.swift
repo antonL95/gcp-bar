@@ -35,12 +35,22 @@ struct BillingSectionView: View {
 
             case .unconfigured:
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("BigQuery Billing Export is not configured for this profile.")
+                    Text("No BigQuery Billing Export table found automatically for this account.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    Button("Configure BigQuery Table", action: onOpenSettings)
-                        .buttonStyle(.bordered)
+                    HStack(spacing: 8) {
+                        Button("Enable in GCP Console") {
+                            if let url = URL(string: "https://console.cloud.google.com/billing/export") {
+                                NSWorkspace.shared.open(url)
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
                         .controlSize(.small)
+
+                        Button("Set Manually", action: onOpenSettings)
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                    }
                 }
 
             case .loading(let previous):
@@ -152,7 +162,7 @@ struct BillingSectionView: View {
                                                 .foregroundStyle(.secondary)
                                                 .lineLimit(1)
                                             Spacer()
-                                            Text(MonitorStore.formatCurrency(service.netCost, currency: snapshot.currency))
+                                            Text(costLabel(gross: service.grossCost, net: service.netCost, currency: snapshot.currency))
                                                 .font(.caption2)
                                                 .monospacedDigit()
                                                 .foregroundStyle(.secondary)
@@ -166,7 +176,7 @@ struct BillingSectionView: View {
                                         .font(.caption)
                                         .lineLimit(1)
                                     Spacer()
-                                    Text(MonitorStore.formatCurrency(project.netCost, currency: snapshot.currency))
+                                    Text(costLabel(gross: project.grossCost, net: project.netCost, currency: snapshot.currency))
                                         .font(.caption.weight(.medium))
                                         .monospacedDigit()
                                 }
@@ -194,7 +204,7 @@ struct BillingSectionView: View {
                                     }
                                 }
                                 Spacer()
-                                Text(MonitorStore.formatCurrency(service.netCost, currency: snapshot.currency))
+                                Text(costLabel(gross: service.grossCost, net: service.netCost, currency: snapshot.currency))
                                     .font(.caption.weight(.medium))
                                     .monospacedDigit()
                             }
@@ -226,8 +236,16 @@ struct BillingSectionView: View {
             return services
         }
         let top = Array(services.prefix(8))
-        let tailSum = services.dropFirst(8).reduce(0.0) { $0 + $1.netCost }
-        return top + [ServiceSpend(id: "__other__", serviceName: "Other", netCost: tailSum, usage: nil)]
+        let tailNet = services.dropFirst(8).reduce(0.0) { $0 + $1.netCost }
+        let tailGross = services.dropFirst(8).reduce(0.0) { $0 + $1.grossCost }
+        return top + [ServiceSpend(id: "__other__", serviceName: "Other", grossCost: tailGross, netCost: tailNet, usage: nil)]
+    }
+
+    private func costLabel(gross: Double, net: Double, currency: String) -> String {
+        if abs(gross - net) > 0.005 && gross > 0 {
+            return "\(MonitorStore.formatCurrency(net, currency: currency)) (\(MonitorStore.formatCurrency(gross, currency: currency)) gross)"
+        }
+        return MonitorStore.formatCurrency(net, currency: currency)
     }
 
     private func formatUsage(_ usage: UsageQuantity) -> String {

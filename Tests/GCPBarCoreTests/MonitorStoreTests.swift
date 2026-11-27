@@ -24,13 +24,25 @@ private actor StubTokenProvider: AccessTokenProviding {
 
 private actor StubBillingClient: BigQueryBillingFetching {
     var handler: @Sendable (YearMonth) throws -> BillingSnapshot
+    var discoveredTable: BigQueryTableReference?
 
-    init(handler: @escaping @Sendable (YearMonth) throws -> BillingSnapshot) {
+    init(
+        discoveredTable: BigQueryTableReference? = nil,
+        handler: @escaping @Sendable (YearMonth) throws -> BillingSnapshot
+    ) {
+        self.discoveredTable = discoveredTable
         self.handler = handler
     }
 
     func setHandler(_ newHandler: @escaping @Sendable (YearMonth) throws -> BillingSnapshot) {
         handler = newHandler
+    }
+
+    func discoverBillingExportTable(
+        preferredProjectID: String,
+        accessToken: String
+    ) async throws -> BigQueryTableReference? {
+        discoveredTable
     }
 
     func fetchMonthlyBilling(
@@ -407,6 +419,66 @@ final class MonitorStoreTests: XCTestCase {
             XCTAssertEqual(snapshot.completedVMCount, 3)
         } else {
             XCTFail("Expected retry after 401 to succeed")
+        }
+    }
+
+    func testAutoDiscoversBigQueryTableWhenUnconfiguredInSettings() async throws {
+        let (defaults, suite) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let profile = Profile(
+            id: "gcloud:personal",
+            displayName: "personal",
+            projectID: "proj-1",
+            authMode: .gcloud(configurationName: "personal"),
+            isDiscovered: true
+        )
+        let profileStore = ProfileStore(userDefaults: defaults)
+        let discovered = try BigQueryTableReference(rawValue: "proj-1.billing.gcp_billing_export_v1_123456")
+
+        let billingClient = StubBillingClient(discoveredTable: discovered) { month in
+            BillingSnapshot(
+                month: month,
+                currency: "USD",
+                grossCost: 20.0,
+                creditsTotal: -20.0,
+                totalNetCost: 0.0,
+                projects: [],
+                services: [],
+                fetchedAt: Date()
+            )
+        }
+        let computeClient = StubComputeClient { month in
+            ComputeSnapshot(
+                month: month,
+                runningVMs: [],
+                completedVMCount: 0,
+                activeVMCount: 0,
+                completedMinutes: 0,
+                activeMinutes: 0,
+                totalMinutes: 0,
+                estimatedCostUSD: 0,
+                hourlyRateUSD: 0.059,
+                fetchedAt: Date()
+            )
+        }
+
+        let store = MonitorStore(
+            profileStore: profileStore,
+            keychain: StubKeychain(),
+            tokenProvider: StubTokenProvider(),
+            billingClient: billingClient,
+            computeClient: computeClient,
+            discoveredProfilesProvider: { [profile] }
+        )
+
+        await store.refreshNow()
+
+        if case .loaded(let snapshot) = store.currentMonthBilling {
+            XCTAssertEqual(snapshot.grossCost, 20.0, accuracy: 0.001)
+            XCTAssertEqual(snapshot.totalNetCost, 0.0, accuracy: 0.001)
+        } else {
+            XCTFail("Expected auto-discovered BigQuery table to load billing snapshot")
         }
     }
 }

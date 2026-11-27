@@ -57,6 +57,7 @@ public final class MonitorStore: ObservableObject {
     private var computePollingTask: Task<Void, Never>?
     private var profileGeneration: UInt64 = 0
     private var popoverGeneration: UInt64 = 0
+    private var discoveredTablesByProfileID: [String: BigQueryTableReference?] = [:]
 
     public init(
         profileStore: ProfileStore = ProfileStore(),
@@ -185,6 +186,7 @@ public final class MonitorStore: ObservableObject {
         guard let profile = activeProfile else { return }
         profileGeneration &+= 1
         popoverGeneration &+= 1
+        discoveredTablesByProfileID.removeValue(forKey: profile.id)
         profileStore.saveSettings(settings, for: profile.id)
         objectWillChange.send()
         await refreshNow()
@@ -329,14 +331,8 @@ public final class MonitorStore: ObservableObject {
         let syncPopover = (selectedMonth == current)
 
         if includeBilling {
-            if let rawTable = settings.bigQueryTable?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !rawTable.isEmpty {
-                currentMonthBilling = .loading(previous: currentMonthBilling.value)
-                if syncPopover { popoverBilling = currentMonthBilling }
-            } else {
-                currentMonthBilling = .unconfigured
-                if syncPopover { popoverBilling = .unconfigured }
-            }
+            currentMonthBilling = .loading(previous: currentMonthBilling.value)
+            if syncPopover { popoverBilling = currentMonthBilling }
         }
 
         if includeCompute {
@@ -394,12 +390,7 @@ public final class MonitorStore: ObservableObject {
         let authMode = effectiveAuthMode(for: profile)
         let targetMonth = selectedMonth
 
-        if let rawTable = settings.bigQueryTable?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !rawTable.isEmpty {
-            popoverBilling = .loading(previous: popoverBilling.value)
-        } else {
-            popoverBilling = .unconfigured
-        }
+        popoverBilling = .loading(previous: popoverBilling.value)
         popoverCompute = .loading(previous: popoverCompute.value)
 
         async let billingResult = fetchBillingState(
@@ -450,19 +441,40 @@ public final class MonitorStore: ObservableObject {
         month: YearMonth,
         previous: BillingSnapshot?
     ) async -> SectionState<BillingSnapshot> {
-        guard let rawTable = settings.bigQueryTable?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !rawTable.isEmpty else {
-            return .unconfigured
-        }
-
         let tableRef: BigQueryTableReference
-        do {
-            tableRef = try BigQueryTableReference(rawValue: rawTable)
-        } catch {
-            return .failed(
-                errorMessage: "Invalid BigQuery table format. Expected project.dataset.table.",
-                reauthCommand: nil
-            )
+        if let rawTable = settings.bigQueryTable?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawTable.isEmpty {
+            do {
+                tableRef = try BigQueryTableReference(rawValue: rawTable)
+            } catch {
+                return .failed(
+                    errorMessage: "Invalid BigQuery table format. Expected project.dataset.table.",
+                    reauthCommand: nil
+                )
+            }
+        } else {
+            if let cached = discoveredTablesByProfileID[profile.id] {
+                guard let resolved = cached else {
+                    return .unconfigured
+                }
+                tableRef = resolved
+            } else {
+                do {
+                    let discovered = try await withTokenRetry(authMode: authMode) { token in
+                        try await billingClient.discoverBillingExportTable(
+                            preferredProjectID: profile.projectID,
+                            accessToken: token
+                        )
+                    }
+                    discoveredTablesByProfileID[profile.id] = discovered
+                    guard let resolved = discovered else {
+                        return .unconfigured
+                    }
+                    tableRef = resolved
+                } catch {
+                    return mapErrorState(error, previous: previous)
+                }
+            }
         }
 
         let queryProjectID: String
