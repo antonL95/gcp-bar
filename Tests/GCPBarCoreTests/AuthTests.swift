@@ -1,0 +1,188 @@
+import XCTest
+import Security
+@testable import GCPBarCore
+
+private actor MockProcessRunner: ProcessRunning {
+    var handler: @Sendable (URL, [String]) throws -> ProcessOutput
+    private(set) var callCount = 0
+
+    init(handler: @escaping @Sendable (URL, [String]) throws -> ProcessOutput) {
+        self.handler = handler
+    }
+
+    func run(executableURL: URL, arguments: [String]) async throws -> ProcessOutput {
+        callCount += 1
+        return try handler(executableURL, arguments)
+    }
+}
+
+private final class InMemoryKeychainStore: KeychainStoring, @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [String: Data] = [:]
+
+    func save(data: Data, account: String) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        storage[account] = data
+    }
+
+    func load(account: String) throws -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage[account]
+    }
+
+    func delete(account: String) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        storage.removeValue(forKey: account)
+    }
+}
+
+private actor MockHTTPClient: HTTPClient {
+    var handler: @Sendable (URLRequest) throws -> HTTPResponse
+    private(set) var requests: [URLRequest] = []
+
+    init(handler: @escaping @Sendable (URLRequest) throws -> HTTPResponse) {
+        self.handler = handler
+    }
+
+    func send(_ request: URLRequest) async throws -> HTTPResponse {
+        requests.append(request)
+        return try handler(request)
+    }
+}
+
+final class AuthTests: XCTestCase {
+    func testGCloudTokenProviderReturnsTrimmedToken() async throws {
+        let runner = MockProcessRunner { _, args in
+            XCTAssertEqual(args, ["auth", "print-access-token", "--configuration=personal"])
+            return ProcessOutput(exitCode: 0, stdout: "ya29.test-token\n", stderr: "")
+        }
+        let provider = GCloudTokenProvider(
+            processRunner: runner,
+            executablePathProvider: { "/opt/homebrew/bin/gcloud" }
+        )
+
+        let token = try await provider.accessToken(forConfiguration: "personal")
+        XCTAssertEqual(token, "ya29.test-token")
+    }
+
+    func testGCloudTokenProviderDetectsReauthRequired() async throws {
+        let runner = MockProcessRunner { _, _ in
+            ProcessOutput(
+                exitCode: 1,
+                stdout: "",
+                stderr: "ERROR: (gcloud.auth.print-access-token) Reauthentication failed. Please run `gcloud auth login`."
+            )
+        }
+        let provider = GCloudTokenProvider(
+            processRunner: runner,
+            executablePathProvider: { "/opt/homebrew/bin/gcloud" }
+        )
+
+        do {
+            _ = try await provider.accessToken(forConfiguration: "personal")
+            XCTFail("Expected AuthError.reauthRequired")
+        } catch let error as AuthError {
+            XCTAssertEqual(error, .reauthRequired(configurationName: "personal"))
+        }
+    }
+
+    func testServiceAccountSignsPKCS8KeyAndExchangesTokenWithCaching() async throws {
+        let (pkcs8PEM, publicKey) = try generateTestPKCS8RSAKeyPair()
+        let credentials = ServiceAccountCredentials(
+            projectID: "proj-test",
+            clientEmail: "monitor@proj-test.iam.gserviceaccount.com",
+            privateKey: pkcs8PEM,
+            tokenURI: "https://oauth2.googleapis.com/token"
+        )
+        let keychain = InMemoryKeychainStore()
+        let jsonData = try JSONEncoder().encode(credentials)
+        try keychain.save(data: jsonData, account: "sa:test")
+
+        let httpClient = MockHTTPClient { request in
+            XCTAssertEqual(request.url?.absoluteString, "https://oauth2.googleapis.com/token")
+            let responseJSON = #"{"access_token":"ya29.sa-token","expires_in":3600,"token_type":"Bearer"}"#
+            return HTTPResponse(statusCode: 200, data: Data(responseJSON.utf8))
+        }
+
+        let saProvider = ServiceAccountTokenProvider(keychain: keychain, httpClient: httpClient)
+        let composite = CompositeTokenProvider(
+            gcloudProvider: GCloudTokenProvider(
+                processRunner: MockProcessRunner { _, _ in ProcessOutput(exitCode: 1, stdout: "", stderr: "") },
+                executablePathProvider: { nil }
+            ),
+            serviceAccountProvider: saProvider
+        )
+
+        let mode = AuthMode.serviceAccount(
+            keychainAccount: "sa:test",
+            clientEmail: "monitor@proj-test.iam.gserviceaccount.com"
+        )
+        let first = try await composite.accessToken(for: mode)
+        let second = try await composite.accessToken(for: mode)
+        XCTAssertEqual(first, "ya29.sa-token")
+        XCTAssertEqual(second, "ya29.sa-token")
+
+        let requests = await httpClient.requests
+        XCTAssertEqual(requests.count, 1)
+
+        let body = String(data: try XCTUnwrap(requests[0].httpBody), encoding: .utf8) ?? ""
+        XCTAssertTrue(body.contains("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer"))
+        let assertion = try XCTUnwrap(
+            body.split(separator: "&")
+                .first { $0.hasPrefix("assertion=") }
+                .map { String($0.dropFirst("assertion=".count)) }
+        )
+        let jwtParts = assertion.split(separator: ".")
+        XCTAssertEqual(jwtParts.count, 3)
+
+        let signingInput = Data("\(jwtParts[0]).\(jwtParts[1])".utf8)
+        let signature = try XCTUnwrap(Self.base64URLDecode(String(jwtParts[2])))
+        var verifyError: Unmanaged<CFError>?
+        let verified = SecKeyVerifySignature(
+            publicKey,
+            .rsaSignatureMessagePKCS1v15SHA256,
+            signingInput as CFData,
+            signature as CFData,
+            &verifyError
+        )
+        XCTAssertTrue(verified, "RS256 JWT signature failed verification")
+    }
+
+    private func generateTestPKCS8RSAKeyPair() throws -> (String, SecKey) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/openssl")
+        process.arguments = ["genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = Pipe()
+        try process.run()
+        process.waitUntilExit()
+        XCTAssertEqual(process.terminationStatus, 0)
+
+        let pemData = pipe.fileHandleForReading.readDataToEndOfFile()
+        let pem = try XCTUnwrap(String(data: pemData, encoding: .utf8))
+        let pkcs1DER = try PKCS8RSAKeyParser.extractPKCS1PrivateKey(fromPEM: pem)
+        let keyAttributes: [String: Any] = [
+            kSecAttrKeyType as String: kSecAttrKeyTypeRSA,
+            kSecAttrKeyClass as String: kSecAttrKeyClassPrivate
+        ]
+        var error: Unmanaged<CFError>?
+        let privateKey = try XCTUnwrap(SecKeyCreateWithData(pkcs1DER as CFData, keyAttributes as CFDictionary, &error))
+        let publicKey = try XCTUnwrap(SecKeyCopyPublicKey(privateKey))
+        return (pem, publicKey)
+    }
+
+    private static func base64URLDecode(_ input: String) -> Data? {
+        var base64 = input
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        let remainder = base64.count % 4
+        if remainder > 0 {
+            base64 += String(repeating: "=", count: 4 - remainder)
+        }
+        return Data(base64Encoded: base64)
+    }
+}
