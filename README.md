@@ -1,65 +1,106 @@
+<div align="center">
+
 # GCP Bar
 
-A lightweight, native macOS menu bar application for monitoring monthly Google Cloud Platform (GCP) spend and Compute Engine usage.
+**A lightweight, native macOS menu bar monitor for Google Cloud spending, credits, and Compute Engine usage.**
+
+[![CI](https://github.com/antonL95/gcp-bar/actions/workflows/ci.yml/badge.svg)](https://github.com/antonL95/gcp-bar/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/antonL95/gcp-bar?display_name=tag)](https://github.com/antonL95/gcp-bar/releases/latest)
+[![Platform](https://img.shields.io/badge/macOS-13%2B-black?logo=apple)](https://github.com/antonL95/gcp-bar/releases)
+[![Swift](https://img.shields.io/badge/Swift-6-F05138?logo=swift&logoColor=white)](Package.swift)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+</div>
+
+---
+
+## Why GCP Bar
+
+Keeping track of Google Cloud spend usually means opening the GCP Console or running ad hoc shell scripts. GCP Bar sits quietly in your macOS menu bar and gives you an instant view of what you have spent this month, how much your credits are covering, what you actually owe in real money, and which Compute Engine VMs are running right now.
+
+Built in pure Swift and SwiftUI with zero third party dependencies and a native macOS Liquid Glass popover.
 
 ## Features
 
-- **Whole account monthly spend via BigQuery Billing Export:** Shows gross usage, credits applied, and net billed spend (real money) across your entire GCP billing account, with a toggle between **By Project** (including account level credits and expandable service rows) and **By Service** (with usage quantities).
-- **Optional remaining credits tracker:** Enter your starting credit grant amount and grant start date in Profile Settings to estimate remaining credits by subtracting credits applied in BigQuery since that date.
-- **Live Compute Engine monitoring:** Works out of the box even before BigQuery Billing Export is configured. Displays currently running VMs, monthly VM minutes (with a 60 second minimum per VM and optional VM name prefix filter), and estimated monthly Compute cost.
-- **No periodic re-login with Service Account keys:** Supports both auto discovered `gcloud` CLI configurations and imported read only Service Account JSON keys (stored in macOS Keychain, never in `UserDefaults`).
-- **Month browsing with pinned menu bar:** Switch to previous calendar months in the popover while keeping the menu bar pinned to the current UTC month and live active VMs.
-- **Native macOS app:** Pure Swift and SwiftUI (`MenuBarExtra`, macOS 13+), low memory footprint, and zero third party dependencies.
+- **Real money vs. credits breakdown:** Displays **Billed (real money)**, **Gross usage**, and **Credits applied** across your entire GCP billing account, plus a breakdown of individual credits by name (such as Google AI subscription monthly credits and Free Tier).
+- **Per project and per service views:** Toggle between **By Project** (with expandable service lists and account level credits) and **By Service** (with usage quantities and automatic grouping of small tail services into Other).
+- **Automatic BigQuery discovery:** Scans your accessible BigQuery projects for `gcp_billing_export_v1_*` or `gcp_billing_export_resource_v1_*` tables automatically, so you do not have to copy and paste table names manually.
+- **Monthly and one time credits tracker:** Optionally track a monthly recurring credit allowance (such as `$10/mo` or `$100/mo` AI subscription credits) or a one time grant (such as a `$300` free trial) with a live progress bar.
+- **Live Compute Engine monitoring:** Works out of the box even before BigQuery Billing Export is enabled. Shows active VMs (machine type, zone, uptime), monthly VM minutes (with a 60 second minimum per VM and optional VM name prefix filter), and estimated Compute cost.
+- **No periodic re login:** Supports both auto discovered `gcloud` CLI configurations and read only Service Account JSON keys imported securely into the macOS Keychain.
+- **Native macOS UX:** Left click the menu bar icon for the popover, right click for a native menu (Refresh, Settings, Billing Console, Quit), browse previous months while the menu bar stays pinned to the current UTC month, and enable Launch at Login.
 
-## Requirements
+## Installation
 
-- macOS 13 (Ventura) or later
-- Swift 6 / Xcode (when building from source)
-- Either a read only GCP Service Account JSON key (recommended) or the `gcloud` CLI
+### Download DMG (recommended)
 
-## Build and Run
+1. Download the latest `GCPBar-vX.Y.Z.dmg` from [GitHub Releases](https://github.com/antonL95/gcp-bar/releases/latest).
+2. Open the `.dmg` and drag **GCP Bar** into **Applications**.
+3. Launch **GCP Bar** from Applications.
+
+> **Note on unsigned builds:** Open source builds are ad hoc signed rather than Apple notarized. If macOS Gatekeeper blocks the first launch, clear the quarantine attribute once and open the app again:
+> ```bash
+> xattr -cr /Applications/GCPBar.app
+> open /Applications/GCPBar.app
+> ```
+
+### Build from source
+
+Requires macOS 13 (Ventura) or later and Swift 6 / Xcode.
 
 ```bash
 git clone https://github.com/antonL95/gcp-bar.git
 cd gcp-bar
 swift test
-./scripts/bundle-app.sh
-open dist/GCPBar.app
-```
-
-To install into Applications:
-
-```bash
-cp -R dist/GCPBar.app /Applications/
+./scripts/package-dmg.sh 0.1.0
+open dist/GCPBar-0.1.0.dmg
 ```
 
 ## Setup
 
-### 1. Authentication (Service Account recommended)
+### 1. Authentication
 
-To avoid periodic `gcloud` session expiry, create a read only Service Account in GCP:
+GCP Bar supports two authentication methods and lets you switch between profiles directly from the popover:
 
-1. Create a Service Account in your GCP project (for example, `gcp-bar-reader`).
-2. Grant only the read only roles you need:
-   - `roles/compute.viewer` (for live VMs and monthly Compute Engine operations)
-   - `roles/bigquery.jobUser` on the project that runs BigQuery queries (optional, for Billing Export)
-   - `roles/bigquery.dataViewer` on the BigQuery Billing Export dataset (optional, for Billing Export)
-3. Download a JSON key for the Service Account.
-4. Open GCP Bar Settings, click **Add Service Account Profile...** (or **Attach Service Account Key...** on an existing `gcloud` profile), and select the JSON file.
-5. GCP Bar imports the key into macOS Keychain. You can delete the downloaded JSON file afterward.
+#### Option A: Service Account JSON key (recommended, never expires)
 
-If you prefer `gcloud` CLI authentication, GCP Bar automatically discovers named configurations in `~/.config/gcloud/configurations/config_*`.
+1. In Google Cloud Console, create a Service Account (for example, `gcp-bar-reader`).
+2. Grant read only IAM roles:
+   - `roles/compute.viewer` (live VMs and monthly Compute Engine operations)
+   - `roles/bigquery.jobUser` on the project running BigQuery queries (for Billing Export)
+   - `roles/bigquery.dataViewer` on the BigQuery Billing Export dataset (for Billing Export)
+3. Download a JSON key for that Service Account.
+4. Open **GCP Bar > Settings > Profile**, click **Add Service Account Profile...** (or **Attach Service Account Key...** on an existing `gcloud` profile), and select the JSON file.
+5. GCP Bar imports the key into your macOS Keychain. You can delete the downloaded JSON file afterward.
 
-### 2. BigQuery Billing Export (optional)
+#### Option B: Existing `gcloud` CLI configurations
 
-GCP does not expose a direct REST endpoint for current month dollar spend across all services. To see actual billed spend:
+GCP Bar automatically discovers named configurations in `~/.config/gcloud/configurations/config_*` and mints short lived tokens via `gcloud auth print-access-token`. If your `gcloud` session expires, GCP Bar provides a one click button to copy the exact `gcloud auth login --configuration=...` command.
 
-1. Open **Billing > Billing export** in the Google Cloud Console.
-2. Enable **Standard usage cost** (or **Detailed usage cost**) export to a BigQuery dataset.
-3. Copy the full table name in the form `project_id.dataset_id.gcp_billing_export_v1_XXXXXX`.
-4. Paste it into **Settings > Profile > BigQuery Billing Export** and save.
+### 2. Enable BigQuery Billing Export
 
-Queries filter by `invoice.month` and prune partitions on `usage_start_time`, keeping scan volume minimal and well inside BigQuery's 1 TB monthly free tier.
+GCP does not expose a direct REST API for current month dollar spend across all services. To see actual billed spend, gross usage, and credits:
+
+1. Open **Billing > Billing export** in the [Google Cloud Console](https://console.cloud.google.com/billing/export).
+2. Enable **Standard usage cost** export to a BigQuery dataset (Detailed usage cost is also supported).
+3. Wait a few hours for GCP to create the table and populate initial rows.
+4. Click Refresh in GCP Bar. The export table is discovered automatically.
+
+Queries filter by `invoice.month` and prune partitions on `_PARTITIONTIME`, keeping query scan volume minimal and well inside BigQuery's 1 TB monthly free tier.
+
+### 3. Optional Credits Tracker
+
+GCP does not expose remaining promotional or AI subscription credit balances via API. To track remaining credits visually:
+
+1. Open **Settings > Profile > Credits Tracker**.
+2. Choose **Monthly** (for recurring AI subscription credits such as `$10/mo` or `$100/mo`) or **One-time** (for a multi month grant with a `YYYY-MM-DD` start date).
+3. Save. GCP Bar subtracts applied promotional credits from your allowance and shows what remains before real money billing starts.
+
+## Privacy and Security
+
+- **Strictly read only:** GCP Bar never creates, modifies, stops, or deletes any GCP resource.
+- **No plaintext secrets:** Imported Service Account keys are stored in the macOS Keychain (`kSecAttrAccessibleAfterFirstUnlock`), never in `UserDefaults` or log files. OAuth access tokens stay in memory only.
+- **Zero telemetry:** GCP Bar connects only to Google Cloud APIs (`oauth2.googleapis.com`, `bigquery.googleapis.com`, and `compute.googleapis.com`).
 
 ## License
 
