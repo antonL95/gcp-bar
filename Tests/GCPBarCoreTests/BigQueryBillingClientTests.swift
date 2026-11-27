@@ -92,7 +92,7 @@ final class BigQueryBillingClientTests: XCTestCase {
             HTTPResponse(statusCode: 200, data: Data(responseJSON.utf8))
         }
         let client = BigQueryBillingClient(httpClient: http)
-        let table = try BigQueryTableReference(rawValue: "billing-proj.billing_export.gcp_billing_export_v1_0149B2")
+        let table = try BigQueryTableReference(rawValue: "billing-proj.billing_export.gcp_billing_export_v1_123456")
         let month = try XCTUnwrap(YearMonth(isoString: "2026-11"))
 
         let snapshot = try await client.fetchMonthlyBilling(
@@ -135,9 +135,89 @@ final class BigQueryBillingClientTests: XCTestCase {
         )
         XCTAssertEqual(bodyObject["useLegacySql"] as? Bool, false)
         let query = try XCTUnwrap(bodyObject["query"] as? String)
-        XCTAssertTrue(query.contains("`billing-proj.billing_export.gcp_billing_export_v1_0149B2`"))
+        XCTAssertTrue(query.contains("`billing-proj.billing_export.gcp_billing_export_v1_123456`"))
         XCTAssertTrue(query.contains("invoice.month = @invoice_month"))
-        XCTAssertTrue(query.contains("usage_start_time >="))
+        XCTAssertTrue(query.contains("_PARTITIONTIME >="))
+        XCTAssertTrue(query.contains("IFNULL(SUM(cost), 0)"))
+        XCTAssertTrue(query.contains("GROUP BY project_id, project_name, service_description, currency, usage_unit"))
+    }
+
+    func testPollsUntilJobCompleteAndPaginatesRows() async throws {
+        let page0Incomplete = """
+        {
+          "jobComplete": false,
+          "jobReference": { "projectId": "query-proj", "jobId": "job-123", "location": "EU" }
+        }
+        """
+        let page1 = """
+        {
+          "jobComplete": true,
+          "jobReference": { "projectId": "query-proj", "jobId": "job-123", "location": "EU" },
+          "pageToken": "tok-2",
+          "rows": [
+            { "f": [{ "v": "proj-a" }, { "v": "Alpha" }, { "v": "Compute Engine" }, { "v": "USD" }, { "v": "5.00" }, { "v": "10" }, { "v": "seconds" }] }
+          ]
+        }
+        """
+        let page2 = """
+        {
+          "jobComplete": true,
+          "jobReference": { "projectId": "query-proj", "jobId": "job-123", "location": "EU" },
+          "rows": [
+            { "f": [{ "v": "proj-b" }, { "v": "Beta" }, { "v": "Cloud Run" }, { "v": "USD" }, { "v": "3.25" }, { "v": "20" }, { "v": "requests" }] }
+          ]
+        }
+        """
+
+        let http = StubHTTPClient { request in
+            let url = request.url?.absoluteString ?? ""
+            if request.httpMethod == "POST" {
+                return HTTPResponse(statusCode: 200, data: Data(page0Incomplete.utf8))
+            }
+            if url.contains("pageToken=tok-2") {
+                return HTTPResponse(statusCode: 200, data: Data(page2.utf8))
+            }
+            return HTTPResponse(statusCode: 200, data: Data(page1.utf8))
+        }
+
+        let client = BigQueryBillingClient(httpClient: http)
+        let table = try BigQueryTableReference(rawValue: "billing-proj.billing_export.gcp_billing_export_v1_123456")
+        let month = try XCTUnwrap(YearMonth(isoString: "2026-11"))
+
+        let snapshot = try await client.fetchMonthlyBilling(
+            tableReference: table,
+            queryProjectID: "query-proj",
+            month: month,
+            accessToken: "ya29.token"
+        )
+
+        XCTAssertEqual(snapshot.totalNetCost, 8.25, accuracy: 0.001)
+        XCTAssertEqual(snapshot.projects.count, 2)
+    }
+
+    func testRejectsPathTraversalQueryProjectID() async throws {
+        let http = StubHTTPClient { _ in
+            XCTFail("Should not hit network for invalid project ID")
+            return HTTPResponse(statusCode: 200, data: Data())
+        }
+        let client = BigQueryBillingClient(httpClient: http)
+        let table = try BigQueryTableReference(rawValue: "p.d.t")
+        let month = try XCTUnwrap(YearMonth(isoString: "2026-11"))
+
+        do {
+            _ = try await client.fetchMonthlyBilling(
+                tableReference: table,
+                queryProjectID: "bad/../../project",
+                month: month,
+                accessToken: "t"
+            )
+            XCTFail("Expected invalid project ID error")
+        } catch let error as GCPAPIError {
+            guard case .httpStatus(0, _) = error else {
+                XCTFail("Unexpected error: \(error)")
+                return
+            }
+        }
     }
 
     func testForbiddenAndNotFoundErrorMapping() async throws {

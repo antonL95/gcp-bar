@@ -55,6 +55,8 @@ public final class MonitorStore: ObservableObject {
     private let discoveredProfilesProvider: @Sendable () -> [Profile]
     private var billingPollingTask: Task<Void, Never>?
     private var computePollingTask: Task<Void, Never>?
+    private var profileGeneration: UInt64 = 0
+    private var popoverGeneration: UInt64 = 0
 
     public init(
         profileStore: ProfileStore = ProfileStore(),
@@ -151,6 +153,8 @@ public final class MonitorStore: ObservableObject {
 
     public func selectProfile(_ id: String) async {
         guard profiles.contains(where: { $0.id == id }) else { return }
+        profileGeneration &+= 1
+        popoverGeneration &+= 1
         activeProfileID = id
         profileStore.saveActiveProfileID(id)
         currentMonthBilling = .idle
@@ -161,6 +165,7 @@ public final class MonitorStore: ObservableObject {
     }
 
     public func selectMonth(_ month: YearMonth) async {
+        popoverGeneration &+= 1
         let current = YearMonth.current()
         selectedMonth = min(month, current)
         if selectedMonth == current {
@@ -178,6 +183,8 @@ public final class MonitorStore: ObservableObject {
 
     public func updateActiveProfileSettings(_ settings: ProfileSettings) async {
         guard let profile = activeProfile else { return }
+        profileGeneration &+= 1
+        popoverGeneration &+= 1
         profileStore.saveSettings(settings, for: profile.id)
         objectWillChange.send()
         await refreshNow()
@@ -191,17 +198,25 @@ public final class MonitorStore: ObservableObject {
 
     public func importServiceAccountJSON(data: Data, attachToProfileID: String?) async throws {
         let credentials = try JSONDecoder().decode(ServiceAccountCredentials.self, from: data)
+        try credentials.validate()
         _ = try PKCS8RSAKeyParser.extractPKCS1PrivateKey(fromPEM: credentials.privateKey)
 
         if let attachToProfileID, profiles.contains(where: { $0.id == attachToProfileID }) {
             let keychainAccount = "sa-override:\(attachToProfileID)"
-            try keychain.save(data: data, account: keychainAccount)
             var settings = profileStore.settings(for: attachToProfileID)
-            settings.authModeOverride = .serviceAccount(
+            if let existingOverride = settings.authModeOverride {
+                await tokenProvider.invalidate(for: existingOverride)
+            }
+            try keychain.save(data: data, account: keychainAccount)
+            let newMode = AuthMode.serviceAccount(
                 keychainAccount: keychainAccount,
                 clientEmail: credentials.clientEmail
             )
+            await tokenProvider.invalidate(for: newMode)
+            settings.authModeOverride = newMode
             profileStore.saveSettings(settings, for: attachToProfileID)
+            profileGeneration &+= 1
+            popoverGeneration &+= 1
             objectWillChange.send()
             await refreshNow()
             return
@@ -229,23 +244,36 @@ public final class MonitorStore: ObservableObject {
 
     public func detachServiceAccount(fromProfileID profileID: String) async {
         var settings = profileStore.settings(for: profileID)
-        if case .serviceAccount(let keychainAccount, _) = settings.authModeOverride {
-            try? keychain.delete(account: keychainAccount)
+        if let existingOverride = settings.authModeOverride {
+            await tokenProvider.invalidate(for: existingOverride)
+            if case .serviceAccount(let keychainAccount, _) = existingOverride {
+                try? keychain.delete(account: keychainAccount)
+            }
         }
         settings.authModeOverride = nil
         profileStore.saveSettings(settings, for: profileID)
+        profileGeneration &+= 1
+        popoverGeneration &+= 1
         objectWillChange.send()
         await refreshNow()
     }
 
     public func removeServiceAccountProfile(_ id: String) async {
         var manual = profileStore.loadManualProfiles()
-        if let existing = manual.first(where: { $0.id == id }),
-           case .serviceAccount(let keychainAccount, _) = existing.authMode {
-            try? keychain.delete(account: keychainAccount)
+        if let existing = manual.first(where: { $0.id == id }) {
+            await tokenProvider.invalidate(for: existing.authMode)
+            if case .serviceAccount(let keychainAccount, _) = existing.authMode {
+                try? keychain.delete(account: keychainAccount)
+            }
         }
         manual.removeAll { $0.id == id }
         profileStore.saveManualProfiles(manual)
+        profileGeneration &+= 1
+        popoverGeneration &+= 1
+        currentMonthBilling = .idle
+        currentMonthCompute = .idle
+        popoverBilling = .idle
+        popoverCompute = .idle
         reloadProfiles()
         await refreshNow()
     }
@@ -294,6 +322,7 @@ public final class MonitorStore: ObservableObject {
 
     private func refreshCurrentMonth(includeBilling: Bool, includeCompute: Bool) async {
         guard let profile = activeProfile else { return }
+        let generation = profileGeneration
         let settings = profileStore.settings(for: profile.id)
         let authMode = effectiveAuthMode(for: profile)
         let current = YearMonth.current()
@@ -335,14 +364,21 @@ public final class MonitorStore: ObservableObject {
             )
             : nil
 
-        if let nextBilling = await billingResult {
+        let nextBilling = await billingResult
+        let nextCompute = await computeResult
+
+        guard profileGeneration == generation, activeProfile?.id == profile.id else {
+            return
+        }
+
+        if let nextBilling {
             currentMonthBilling = nextBilling
             if selectedMonth == current {
                 popoverBilling = nextBilling
             }
         }
 
-        if let nextCompute = await computeResult {
+        if let nextCompute {
             currentMonthCompute = nextCompute
             if selectedMonth == current {
                 popoverCompute = nextCompute
@@ -352,6 +388,8 @@ public final class MonitorStore: ObservableObject {
 
     private func refreshPopoverMonthOnly() async {
         guard let profile = activeProfile else { return }
+        let pGen = profileGeneration
+        let mGen = popoverGeneration
         let settings = profileStore.settings(for: profile.id)
         let authMode = effectiveAuthMode(for: profile)
         let targetMonth = selectedMonth
@@ -381,9 +419,27 @@ public final class MonitorStore: ObservableObject {
 
         let nextBilling = await billingResult
         let nextCompute = await computeResult
-        if selectedMonth == targetMonth {
-            popoverBilling = nextBilling
-            popoverCompute = nextCompute
+        guard profileGeneration == pGen,
+              popoverGeneration == mGen,
+              activeProfile?.id == profile.id,
+              selectedMonth == targetMonth else {
+            return
+        }
+        popoverBilling = nextBilling
+        popoverCompute = nextCompute
+    }
+
+    private func withTokenRetry<T: Sendable>(
+        authMode: AuthMode,
+        operation: (String) async throws -> T
+    ) async throws -> T {
+        let token = try await tokenProvider.accessToken(for: authMode)
+        do {
+            return try await operation(token)
+        } catch let error as GCPAPIError where error == .unauthorized {
+            await tokenProvider.invalidate(for: authMode)
+            let refreshedToken = try await tokenProvider.accessToken(for: authMode)
+            return try await operation(refreshedToken)
         }
     }
 
@@ -418,13 +474,14 @@ public final class MonitorStore: ObservableObject {
         }
 
         do {
-            let token = try await tokenProvider.accessToken(for: authMode)
-            let snapshot = try await billingClient.fetchMonthlyBilling(
-                tableReference: tableRef,
-                queryProjectID: queryProjectID,
-                month: month,
-                accessToken: token
-            )
+            let snapshot = try await withTokenRetry(authMode: authMode) { token in
+                try await billingClient.fetchMonthlyBilling(
+                    tableReference: tableRef,
+                    queryProjectID: queryProjectID,
+                    month: month,
+                    accessToken: token
+                )
+            }
             return .loaded(snapshot)
         } catch {
             return mapErrorState(error, previous: previous)
@@ -439,15 +496,16 @@ public final class MonitorStore: ObservableObject {
         previous: ComputeSnapshot?
     ) async -> SectionState<ComputeSnapshot> {
         do {
-            let token = try await tokenProvider.accessToken(for: authMode)
-            let snapshot = try await computeClient.fetchMonthlyCompute(
-                projectID: profile.projectID,
-                month: month,
-                vmNamePrefix: settings.vmNamePrefix,
-                hourlyRateUSD: settings.estimatedHourlyRateUSD,
-                accessToken: token,
-                now: Date()
-            )
+            let snapshot = try await withTokenRetry(authMode: authMode) { token in
+                try await computeClient.fetchMonthlyCompute(
+                    projectID: profile.projectID,
+                    month: month,
+                    vmNamePrefix: settings.vmNamePrefix,
+                    hourlyRateUSD: settings.estimatedHourlyRateUSD,
+                    accessToken: token,
+                    now: Date()
+                )
+            }
             return .loaded(snapshot)
         } catch {
             return mapErrorState(error, previous: previous)

@@ -156,19 +156,32 @@ struct SettingsView: View {
                     }
             }
 
-            Button("Save General Settings") {
-                let updated = GlobalSettings(
-                    bigQueryRefreshMinutes: bigQueryRefreshMinutes,
-                    computeRefreshMinutes: computeRefreshMinutes,
-                    customGCloudPath: customGCloudPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        ? nil
-                        : customGCloudPath.trimmingCharacters(in: .whitespacesAndNewlines)
-                )
-                store.updateGlobalSettings(updated)
-                statusMessage = "General settings saved."
-                errorMessage = nil
+            HStack {
+                Button("Save General Settings") {
+                    let updated = GlobalSettings(
+                        bigQueryRefreshMinutes: bigQueryRefreshMinutes,
+                        computeRefreshMinutes: computeRefreshMinutes,
+                        customGCloudPath: customGCloudPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            ? nil
+                            : customGCloudPath.trimmingCharacters(in: .whitespacesAndNewlines)
+                    )
+                    store.updateGlobalSettings(updated)
+                    statusMessage = "General settings saved."
+                    errorMessage = nil
+                }
+                .buttonStyle(.borderedProminent)
+
+                if let statusMessage {
+                    Text(statusMessage)
+                        .font(.caption)
+                        .foregroundStyle(.green)
+                }
+                if let errorMessage {
+                    Text(errorMessage)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
             }
-            .buttonStyle(.borderedProminent)
         }
         .formStyle(.grouped)
     }
@@ -184,6 +197,9 @@ struct SettingsView: View {
         bigQueryRefreshMinutes = global.bigQueryRefreshMinutes
         computeRefreshMinutes = global.computeRefreshMinutes
         customGCloudPath = global.customGCloudPath ?? ""
+        launchAtLogin = SMAppService.mainApp.status == .enabled
+        statusMessage = nil
+        errorMessage = nil
     }
 
     private func saveProfileSettings() {

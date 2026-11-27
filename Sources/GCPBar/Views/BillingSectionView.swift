@@ -134,7 +134,7 @@ struct BillingSectionView: View {
                         .foregroundStyle(.secondary)
                 } else {
                     VStack(alignment: .leading, spacing: 4) {
-                        ForEach(snapshot.services.prefix(8)) { service in
+                        ForEach(displayedServices(from: snapshot.services)) { service in
                             HStack(alignment: .firstTextBaseline) {
                                 VStack(alignment: .leading, spacing: 1) {
                                     Text(service.serviceName)
@@ -172,6 +172,15 @@ struct BillingSectionView: View {
                 .controlSize(.small)
             }
         }
+    }
+
+    private func displayedServices(from services: [ServiceSpend]) -> [ServiceSpend] {
+        guard services.count > 8 else {
+            return services
+        }
+        let top = Array(services.prefix(8))
+        let tailSum = services.dropFirst(8).reduce(0.0) { $0 + $1.netCost }
+        return top + [ServiceSpend(id: "__other__", serviceName: "Other", netCost: tailSum, usage: nil)]
     }
 
     private func formatUsage(_ usage: UsageQuantity) -> String {

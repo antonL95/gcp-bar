@@ -33,6 +33,21 @@ public struct ServiceAccountCredentials: Codable, Equatable, Sendable {
         privateKey = try container.decode(String.self, forKey: .privateKey)
         tokenURI = try container.decodeIfPresent(String.self, forKey: .tokenURI) ?? "https://oauth2.googleapis.com/token"
     }
+
+    public func validate() throws {
+        guard !projectID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw AuthError.invalidServiceAccountKey("Missing project_id")
+        }
+        guard !clientEmail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw AuthError.invalidServiceAccountKey("Missing client_email")
+        }
+        guard let url = URL(string: tokenURI),
+              url.scheme?.lowercased() == "https",
+              let host = url.host,
+              !host.isEmpty else {
+            throw AuthError.invalidServiceAccountKey("token_uri must be a valid HTTPS URL")
+        }
+    }
 }
 
 public enum PKCS8RSAKeyParser {
@@ -120,6 +135,7 @@ public struct ServiceAccountTokenProvider: Sendable {
         } catch {
             throw AuthError.invalidServiceAccountKey("Failed to decode Service Account JSON")
         }
+        try credentials.validate()
 
         let assertion = try buildSignedJWT(credentials: credentials, now: now)
         guard let tokenURL = URL(string: credentials.tokenURI) else {

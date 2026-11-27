@@ -26,13 +26,15 @@ public struct ComputeEngineClient: ComputeEngineFetching {
         accessToken: String,
         now: Date = Date()
     ) async throws -> ComputeSnapshot {
+        let encodedProject = try Self.validatedProjectPathSegment(projectID)
+
         async let runningVMsTask = fetchRunningVMs(
-            projectID: projectID,
+            encodedProject: encodedProject,
             vmNamePrefix: vmNamePrefix,
             accessToken: accessToken
         )
         async let operationsTask = fetchOperations(
-            projectID: projectID,
+            encodedProject: encodedProject,
             month: month,
             accessToken: accessToken
         )
@@ -40,14 +42,24 @@ public struct ComputeEngineClient: ComputeEngineFetching {
         let runningVMs = try await runningVMsTask
         let operations = try await operationsTask
 
-        var starts: [String: Date] = [:]
-        var ends: [String: Date] = [:]
+        enum EventKind: Int {
+            case insert = 0
+            case delete = 1
+        }
+
+        struct InstanceEvent {
+            let timestamp: Date
+            let kind: EventKind
+        }
+
+        var eventsByInstanceKey: [String: [InstanceEvent]] = [:]
 
         for op in operations {
             if op.error != nil {
                 continue
             }
             guard let targetLink = op.targetLink,
+                  targetLink.contains("/instances/"),
                   let targetName = targetLink.split(separator: "/").last.map(String.init),
                   !targetName.isEmpty else {
                 continue
@@ -60,22 +72,18 @@ public struct ComputeEngineClient: ComputeEngineFetching {
                 continue
             }
 
+            let kind: EventKind
             switch op.operationType {
             case "insert":
-                if let existing = starts[targetName] {
-                    starts[targetName] = min(existing, timestamp)
-                } else {
-                    starts[targetName] = timestamp
-                }
+                kind = .insert
             case "delete":
-                if let existing = ends[targetName] {
-                    ends[targetName] = max(existing, timestamp)
-                } else {
-                    ends[targetName] = timestamp
-                }
+                kind = .delete
             default:
                 continue
             }
+
+            let key = instanceKey(fromTargetLink: targetLink, fallbackName: targetName)
+            eventsByInstanceKey[key, default: []].append(InstanceEvent(timestamp: timestamp, kind: kind))
         }
 
         let monthStart = month.startDateUTC
@@ -85,28 +93,68 @@ public struct ComputeEngineClient: ComputeEngineFetching {
         var activeSeconds = 0.0
         var completedCount = 0
         var activeCount = 0
+        var openInstanceKeys: Set<String> = []
 
         if monthEnd > monthStart {
-            for (name, start) in starts {
-                let endCandidate = ends[name]
-                let isCompleted = endCandidate.map { $0 >= start } ?? false
-                let effectiveEnd = isCompleted ? endCandidate! : monthEnd
-
-                guard effectiveEnd > monthStart, start < monthEnd else {
-                    continue
+            for (key, rawEvents) in eventsByInstanceKey {
+                let sorted = rawEvents.sorted {
+                    if $0.timestamp != $1.timestamp {
+                        return $0.timestamp < $1.timestamp
+                    }
+                    return $0.kind.rawValue < $1.kind.rawValue
                 }
 
-                let clampedStart = max(start, monthStart)
-                let clampedEnd = min(effectiveEnd, monthEnd)
-                let duration = max(60.0, clampedEnd.timeIntervalSince(clampedStart))
+                var currentStart: Date?
+                for event in sorted {
+                    switch event.kind {
+                    case .insert:
+                        if currentStart == nil {
+                            currentStart = event.timestamp
+                        }
+                    case .delete:
+                        guard let start = currentStart else {
+                            continue
+                        }
+                        currentStart = nil
+                        let end = event.timestamp
+                        guard end > monthStart, start < monthEnd else {
+                            continue
+                        }
+                        let clampedStart = max(start, monthStart)
+                        let clampedEnd = min(end, monthEnd)
+                        let duration = max(60.0, clampedEnd.timeIntervalSince(clampedStart))
+                        if end <= monthEnd {
+                            completedSeconds += duration
+                            completedCount += 1
+                        } else {
+                            activeSeconds += duration
+                            activeCount += 1
+                        }
+                    }
+                }
 
-                if isCompleted && endCandidate! <= monthEnd {
-                    completedSeconds += duration
-                    completedCount += 1
-                } else {
+                if let start = currentStart, start < monthEnd {
+                    openInstanceKeys.insert(key)
+                    let clampedStart = max(start, monthStart)
+                    let duration = max(60.0, monthEnd.timeIntervalSince(clampedStart))
                     activeSeconds += duration
                     activeCount += 1
                 }
+            }
+
+            for vm in runningVMs {
+                let key = "\(vm.zone)/\(vm.name)"
+                guard !openInstanceKeys.contains(key) else {
+                    continue
+                }
+                let start = vm.startedAt ?? monthStart
+                guard start < monthEnd else {
+                    continue
+                }
+                let clampedStart = max(start, monthStart)
+                let duration = max(60.0, monthEnd.timeIntervalSince(clampedStart))
+                activeSeconds += duration
+                activeCount += 1
             }
         }
 
@@ -129,24 +177,41 @@ public struct ComputeEngineClient: ComputeEngineFetching {
         )
     }
 
+    private func instanceKey(fromTargetLink targetLink: String, fallbackName: String) -> String {
+        let parts = targetLink.split(separator: "/").map(String.init)
+        if let zonesIndex = parts.firstIndex(of: "zones"),
+           zonesIndex + 1 < parts.count,
+           let name = parts.last {
+            return "\(parts[zonesIndex + 1])/\(name)"
+        }
+        return "/\(fallbackName)"
+    }
+
     private func fetchRunningVMs(
-        projectID: String,
+        encodedProject: String,
         vmNamePrefix: String,
         accessToken: String
     ) async throws -> [RunningVM] {
-        let encodedProject = projectID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? projectID
         var pageToken: String?
         var results: [RunningVM] = []
 
         repeat {
-            var components = URLComponents(string: "https://compute.googleapis.com/compute/v1/projects/\(encodedProject)/aggregated/instances")!
+            guard var components = URLComponents(
+                string: "https://compute.googleapis.com/compute/v1/projects/\(encodedProject)/aggregated/instances"
+            ) else {
+                throw GCPAPIError.httpStatus(0, "Invalid Compute Engine URL")
+            }
             var queryItems = [URLQueryItem(name: "filter", value: "status=RUNNING")]
             if let pageToken {
                 queryItems.append(URLQueryItem(name: "pageToken", value: pageToken))
             }
             components.queryItems = queryItems
 
-            var request = URLRequest(url: components.url!)
+            guard let url = components.url else {
+                throw GCPAPIError.httpStatus(0, "Invalid Compute Engine URL")
+            }
+
+            var request = URLRequest(url: url)
             request.httpMethod = "GET"
             request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
 
@@ -183,28 +248,35 @@ public struct ComputeEngineClient: ComputeEngineFetching {
     }
 
     private func fetchOperations(
-        projectID: String,
+        encodedProject: String,
         month: YearMonth,
         accessToken: String
     ) async throws -> [RawOperation] {
-        let encodedProject = projectID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? projectID
         let lookbackStart = month.startDateUTC.addingTimeInterval(-3 * 86_400)
         let isoFormatter = ISO8601DateFormatter()
         isoFormatter.formatOptions = [.withInternetDateTime]
-        let filter = "(operationType=insert OR operationType=delete) AND insertTime>=\"\(isoFormatter.string(from: lookbackStart))\""
+        let filter = "insertTime>=\"\(isoFormatter.string(from: lookbackStart))\""
 
         var pageToken: String?
         var allOps: [RawOperation] = []
 
         repeat {
-            var components = URLComponents(string: "https://compute.googleapis.com/compute/v1/projects/\(encodedProject)/aggregated/operations")!
+            guard var components = URLComponents(
+                string: "https://compute.googleapis.com/compute/v1/projects/\(encodedProject)/aggregated/operations"
+            ) else {
+                throw GCPAPIError.httpStatus(0, "Invalid Compute Engine URL")
+            }
             var queryItems = [URLQueryItem(name: "filter", value: filter)]
             if let pageToken {
                 queryItems.append(URLQueryItem(name: "pageToken", value: pageToken))
             }
             components.queryItems = queryItems
 
-            var request = URLRequest(url: components.url!)
+            guard let url = components.url else {
+                throw GCPAPIError.httpStatus(0, "Invalid Compute Engine URL")
+            }
+
+            var request = URLRequest(url: url)
             request.httpMethod = "GET"
             request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
 
@@ -223,6 +295,21 @@ public struct ComputeEngineClient: ComputeEngineFetching {
         } while pageToken != nil
 
         return allOps
+    }
+
+    private static func validatedProjectPathSegment(_ projectID: String) throws -> String {
+        let trimmed = projectID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pattern = #"^[A-Za-z0-9:._-]+$"#
+        guard !trimmed.isEmpty,
+              !trimmed.contains(".."),
+              trimmed.range(of: pattern, options: .regularExpression) != nil else {
+            throw GCPAPIError.httpStatus(0, "Invalid GCP project ID")
+        }
+        let allowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))
+        guard let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: allowed) else {
+            throw GCPAPIError.httpStatus(0, "Invalid GCP project ID")
+        }
+        return encoded
     }
 
     private func parseISO8601(_ value: String) -> Date? {

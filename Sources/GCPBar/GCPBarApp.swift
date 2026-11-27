@@ -28,9 +28,10 @@ struct GCPBarApp: App {
         }
         .menuBarExtraStyle(.window)
 
-        Settings {
+        Window("GCP Bar Settings", id: "settings") {
             SettingsView(store: store)
                 .frame(width: 480, height: 420)
         }
+        .windowResizability(.contentSize)
     }
 }

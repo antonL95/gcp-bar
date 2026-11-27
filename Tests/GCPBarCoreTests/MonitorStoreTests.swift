@@ -3,6 +3,7 @@ import XCTest
 
 private actor StubTokenProvider: AccessTokenProviding {
     var result: Result<String, Error>
+    private(set) var invalidationCount = 0
 
     init(result: Result<String, Error> = .success("ya29.stub")) {
         self.result = result
@@ -16,7 +17,9 @@ private actor StubTokenProvider: AccessTokenProviding {
         try result.get()
     }
 
-    func invalidate(for authMode: AuthMode) async {}
+    func invalidate(for authMode: AuthMode) async {
+        invalidationCount += 1
+    }
 }
 
 private actor StubBillingClient: BigQueryBillingFetching {
@@ -340,6 +343,69 @@ final class MonitorStoreTests: XCTestCase {
             XCTAssertEqual(command, "gcloud auth login --configuration=personal")
         } else {
             XCTFail("Expected failed compute state with reauthCommand")
+        }
+    }
+
+    func testInvalidatesCachedTokenAndRetriesOnceOnUnauthorized() async throws {
+        let (defaults, suite) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let profile = Profile(
+            id: "gcloud:personal",
+            displayName: "personal",
+            projectID: "proj-1",
+            authMode: .gcloud(configurationName: "personal"),
+            isDiscovered: true
+        )
+        let profileStore = ProfileStore(userDefaults: defaults)
+        let tokenProvider = StubTokenProvider(result: .success("ya29.expired"))
+
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func next() -> Int {
+                lock.lock()
+                defer { lock.unlock() }
+                value += 1
+                return value
+            }
+        }
+        let calls = Counter()
+        let computeClient = StubComputeClient { month in
+            if calls.next() == 1 {
+                throw GCPAPIError.unauthorized
+            }
+            return ComputeSnapshot(
+                month: month,
+                runningVMs: [],
+                completedVMCount: 3,
+                activeVMCount: 0,
+                completedMinutes: 30,
+                activeMinutes: 0,
+                totalMinutes: 30,
+                estimatedCostUSD: 0.03,
+                hourlyRateUSD: 0.059,
+                fetchedAt: Date()
+            )
+        }
+
+        let store = MonitorStore(
+            profileStore: profileStore,
+            keychain: StubKeychain(),
+            tokenProvider: tokenProvider,
+            billingClient: StubBillingClient { _ in throw GCPAPIError.unauthorized },
+            computeClient: computeClient,
+            discoveredProfilesProvider: { [profile] }
+        )
+
+        await store.refreshNow()
+
+        let invalidations = await tokenProvider.invalidationCount
+        XCTAssertEqual(invalidations, 1)
+        if case .loaded(let snapshot) = store.currentMonthCompute {
+            XCTAssertEqual(snapshot.completedVMCount, 3)
+        } else {
+            XCTFail("Expected retry after 401 to succeed")
         }
     }
 }

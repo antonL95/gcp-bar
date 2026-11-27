@@ -51,15 +51,53 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
         month: YearMonth,
         accessToken: String
     ) async throws -> BillingSnapshot {
-        let encodedProject = queryProjectID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? queryProjectID
+        let encodedProject = try Self.validatedProjectPathSegment(queryProjectID)
+
+        let rows: [BigQueryQueryResponse.Row]
+        do {
+            rows = try await executeQuery(
+                encodedProject: encodedProject,
+                tableReference: tableReference,
+                month: month,
+                usePartitionFilter: true,
+                accessToken: accessToken
+            )
+        } catch let error as GCPAPIError {
+            if case .httpStatus(400, let message) = error,
+               message.contains("_PARTITIONTIME") {
+                rows = try await executeQuery(
+                    encodedProject: encodedProject,
+                    tableReference: tableReference,
+                    month: month,
+                    usePartitionFilter: false,
+                    accessToken: accessToken
+                )
+            } else {
+                throw error
+            }
+        }
+
+        return buildSnapshot(from: rows, month: month, fetchedAt: Date())
+    }
+
+    private func executeQuery(
+        encodedProject: String,
+        tableReference: BigQueryTableReference,
+        month: YearMonth,
+        usePartitionFilter: Bool,
+        accessToken: String
+    ) async throws -> [BigQueryQueryResponse.Row] {
         guard let url = URL(string: "https://bigquery.googleapis.com/bigquery/v2/projects/\(encodedProject)/queries") else {
             throw GCPAPIError.httpStatus(0, "Invalid BigQuery project ID")
         }
 
-        let windowStart = month.startDateUTC.addingTimeInterval(-3 * 86_400)
-        let windowEnd = month.endDateUTC.addingTimeInterval(3 * 86_400)
+        let partitionStart = month.startDateUTC.addingTimeInterval(-3 * 86_400)
         let isoFormatter = ISO8601DateFormatter()
         isoFormatter.formatOptions = [.withInternetDateTime]
+
+        let partitionClause = usePartitionFilter
+            ? "\n  AND _PARTITIONTIME >= TIMESTAMP(@partition_start)"
+            : ""
 
         let sql = """
         SELECT
@@ -67,37 +105,35 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
           project.name AS project_name,
           service.description AS service_description,
           currency,
-          SUM(cost) + IFNULL(SUM((SELECT SUM(c.amount) FROM UNNEST(credits) c)), 0) AS net_cost,
+          IFNULL(SUM(cost), 0) + IFNULL(SUM((SELECT SUM(c.amount) FROM UNNEST(credits) c)), 0) AS net_cost,
           SUM(usage.amount) AS usage_amount,
-          ANY_VALUE(usage.unit) AS usage_unit
+          usage.unit AS usage_unit
         FROM \(tableReference.qualifiedSQLIdentifier)
-        WHERE invoice.month = @invoice_month
-          AND usage_start_time >= TIMESTAMP(@window_start)
-          AND usage_start_time < TIMESTAMP(@window_end)
-        GROUP BY project_id, project_name, service_description, currency
+        WHERE invoice.month = @invoice_month\(partitionClause)
+        GROUP BY project_id, project_name, service_description, currency, usage_unit
         """
+
+        var queryParameters: [[String: Any]] = [
+            [
+                "name": "invoice_month",
+                "parameterType": ["type": "STRING"],
+                "parameterValue": ["value": month.invoiceMonth]
+            ]
+        ]
+        if usePartitionFilter {
+            queryParameters.append([
+                "name": "partition_start",
+                "parameterType": ["type": "STRING"],
+                "parameterValue": ["value": isoFormatter.string(from: partitionStart)]
+            ])
+        }
 
         let payload: [String: Any] = [
             "query": sql,
             "useLegacySql": false,
+            "timeoutMs": 30_000,
             "parameterMode": "NAMED",
-            "queryParameters": [
-                [
-                    "name": "invoice_month",
-                    "parameterType": ["type": "STRING"],
-                    "parameterValue": ["value": month.invoiceMonth]
-                ],
-                [
-                    "name": "window_start",
-                    "parameterType": ["type": "STRING"],
-                    "parameterValue": ["value": isoFormatter.string(from: windowStart)]
-                ],
-                [
-                    "name": "window_end",
-                    "parameterType": ["type": "STRING"],
-                    "parameterValue": ["value": isoFormatter.string(from: windowEnd)]
-                ]
-            ]
+            "queryParameters": queryParameters
         ]
 
         var request = URLRequest(url: url)
@@ -111,17 +147,117 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
             throw apiError
         }
 
-        let decoded = try JSONDecoder().decode(BigQueryQueryResponse.self, from: response.data)
-        return buildSnapshot(from: decoded, month: month, fetchedAt: Date())
+        var page = try JSONDecoder().decode(BigQueryQueryResponse.self, from: response.data)
+        try checkErrors(in: page)
+
+        var pollAttempts = 0
+        while page.jobComplete == false {
+            guard let jobRef = page.jobReference, pollAttempts < 20 else {
+                throw GCPAPIError.httpStatus(504, "BigQuery query timed out before completion")
+            }
+            pollAttempts += 1
+            page = try await fetchQueryResultsPage(
+                jobRef: jobRef,
+                pageToken: nil,
+                accessToken: accessToken
+            )
+            try checkErrors(in: page)
+        }
+
+        var allRows = page.rows ?? []
+        var nextPageToken = page.pageToken
+        while let token = nextPageToken, !token.isEmpty {
+            guard let jobRef = page.jobReference else {
+                break
+            }
+            page = try await fetchQueryResultsPage(
+                jobRef: jobRef,
+                pageToken: token,
+                accessToken: accessToken
+            )
+            try checkErrors(in: page)
+            if let rows = page.rows {
+                allRows.append(contentsOf: rows)
+            }
+            nextPageToken = page.pageToken
+        }
+
+        return allRows
+    }
+
+    private func fetchQueryResultsPage(
+        jobRef: BigQueryQueryResponse.JobReference,
+        pageToken: String?,
+        accessToken: String
+    ) async throws -> BigQueryQueryResponse {
+        let encodedProject = try Self.validatedProjectPathSegment(jobRef.projectId)
+        let allowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))
+        let encodedJobID = jobRef.jobId.addingPercentEncoding(withAllowedCharacters: allowed) ?? jobRef.jobId
+
+        guard var components = URLComponents(
+            string: "https://bigquery.googleapis.com/bigquery/v2/projects/\(encodedProject)/queries/\(encodedJobID)"
+        ) else {
+            throw GCPAPIError.httpStatus(0, "Invalid BigQuery job URL")
+        }
+
+        var queryItems: [URLQueryItem] = [URLQueryItem(name: "timeoutMs", value: "30000")]
+        if let location = jobRef.location, !location.isEmpty {
+            queryItems.append(URLQueryItem(name: "location", value: location))
+        }
+        if let pageToken {
+            queryItems.append(URLQueryItem(name: "pageToken", value: pageToken))
+        }
+        components.queryItems = queryItems
+
+        guard let url = components.url else {
+            throw GCPAPIError.httpStatus(0, "Invalid BigQuery job URL")
+        }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+
+        let response = try await httpClient.send(request)
+        if let apiError = GCPAPIError.from(response: response) {
+            throw apiError
+        }
+        return try JSONDecoder().decode(BigQueryQueryResponse.self, from: response.data)
+    }
+
+    private func checkErrors(in page: BigQueryQueryResponse) throws {
+        if let firstError = page.errors?.first {
+            throw GCPAPIError.httpStatus(400, firstError.message ?? "BigQuery query error")
+        }
+    }
+
+    private static func validatedProjectPathSegment(_ projectID: String) throws -> String {
+        let trimmed = projectID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pattern = #"^[A-Za-z0-9:._-]+$"#
+        guard !trimmed.isEmpty,
+              !trimmed.contains(".."),
+              trimmed.range(of: pattern, options: .regularExpression) != nil else {
+            throw GCPAPIError.httpStatus(0, "Invalid GCP project ID")
+        }
+        let allowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))
+        guard let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: allowed) else {
+            throw GCPAPIError.httpStatus(0, "Invalid GCP project ID")
+        }
+        return encoded
     }
 
     private func buildSnapshot(
-        from response: BigQueryQueryResponse,
+        from rows: [BigQueryQueryResponse.Row],
         month: YearMonth,
         fetchedAt: Date
     ) -> BillingSnapshot {
         var currency = "USD"
         var totalNetCost = 0.0
+
+        struct ServiceAccumulator {
+            var serviceName: String
+            var netCost: Double
+            var usageByUnit: [String: (amount: Double, cost: Double)]
+        }
 
         struct ProjectAccumulator {
             let projectID: String?
@@ -130,17 +266,10 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
             var services: [String: ServiceAccumulator]
         }
 
-        struct ServiceAccumulator {
-            var serviceName: String
-            var netCost: Double
-            var usageAmount: Double
-            var usageUnit: String?
-        }
-
         var projectMap: [String: ProjectAccumulator] = [:]
         var serviceMap: [String: ServiceAccumulator] = [:]
 
-        for row in response.rows ?? [] {
+        for row in rows {
             guard row.f.count >= 7 else { continue }
             let projectID = row.f[0].v
             let rawProjectName = row.f[1].v
@@ -173,13 +302,12 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
             var projectService = projectEntry.services[serviceName] ?? ServiceAccumulator(
                 serviceName: serviceName,
                 netCost: 0.0,
-                usageAmount: 0.0,
-                usageUnit: usageUnit
+                usageByUnit: [:]
             )
             projectService.netCost += netCost
-            projectService.usageAmount += usageAmount
-            if projectService.usageUnit == nil {
-                projectService.usageUnit = usageUnit
+            if let usageUnit, !usageUnit.isEmpty, usageAmount > 0 {
+                let existing = projectService.usageByUnit[usageUnit] ?? (0.0, 0.0)
+                projectService.usageByUnit[usageUnit] = (existing.amount + usageAmount, existing.cost + abs(netCost))
             }
             projectEntry.services[serviceName] = projectService
             projectMap[projectKey] = projectEntry
@@ -187,31 +315,36 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
             var globalService = serviceMap[serviceName] ?? ServiceAccumulator(
                 serviceName: serviceName,
                 netCost: 0.0,
-                usageAmount: 0.0,
-                usageUnit: usageUnit
+                usageByUnit: [:]
             )
             globalService.netCost += netCost
-            if globalService.usageUnit == usageUnit {
-                globalService.usageAmount += usageAmount
-            } else if globalService.usageUnit == nil {
-                globalService.usageUnit = usageUnit
-                globalService.usageAmount = usageAmount
+            if let usageUnit, !usageUnit.isEmpty, usageAmount > 0 {
+                let existing = globalService.usageByUnit[usageUnit] ?? (0.0, 0.0)
+                globalService.usageByUnit[usageUnit] = (existing.amount + usageAmount, existing.cost + abs(netCost))
             }
             serviceMap[serviceName] = globalService
         }
 
+        func primaryUsage(from usageByUnit: [String: (amount: Double, cost: Double)]) -> UsageQuantity? {
+            guard let top = usageByUnit.max(by: { $0.value.cost < $1.value.cost }),
+                  top.value.amount > 0 else {
+                return nil
+            }
+            return UsageQuantity(amount: top.value.amount, unit: top.key)
+        }
+
         let projects: [ProjectSpend] = projectMap
-            .map { key, entry in
+            .compactMap { key, entry -> ProjectSpend? in
+                if entry.projectID == nil && abs(entry.netCost) < 0.0001 {
+                    return nil
+                }
                 let childServices = entry.services.values
                     .map { svc in
-                        let usage: UsageQuantity? = svc.usageUnit.flatMap { unit in
-                            svc.usageAmount > 0 ? UsageQuantity(amount: svc.usageAmount, unit: unit) : nil
-                        }
-                        return ServiceSpend(
+                        ServiceSpend(
                             id: "\(key):\(svc.serviceName)",
                             serviceName: svc.serviceName,
                             netCost: svc.netCost,
-                            usage: usage
+                            usage: primaryUsage(from: svc.usageByUnit)
                         )
                     }
                     .sorted { $0.netCost > $1.netCost }
@@ -233,14 +366,11 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
 
         let services: [ServiceSpend] = serviceMap.values
             .map { svc in
-                let usage: UsageQuantity? = svc.usageUnit.flatMap { unit in
-                    svc.usageAmount > 0 ? UsageQuantity(amount: svc.usageAmount, unit: unit) : nil
-                }
-                return ServiceSpend(
+                ServiceSpend(
                     id: svc.serviceName,
                     serviceName: svc.serviceName,
                     netCost: svc.netCost,
-                    usage: usage
+                    usage: primaryUsage(from: svc.usageByUnit)
                 )
             }
             .sorted { $0.netCost > $1.netCost }
@@ -256,6 +386,14 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
     }
 
     private struct BigQueryQueryResponse: Decodable {
+        struct JobReference: Decodable {
+            let projectId: String
+            let jobId: String
+            let location: String?
+        }
+        struct JobError: Decodable {
+            let message: String?
+        }
         struct Row: Decodable {
             struct Field: Decodable {
                 let v: String?
@@ -271,6 +409,10 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
             }
             let f: [Field]
         }
+        let jobComplete: Bool?
+        let jobReference: JobReference?
+        let pageToken: String?
+        let errors: [JobError]?
         let rows: [Row]?
     }
 }

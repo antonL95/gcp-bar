@@ -151,6 +151,34 @@ final class AuthTests: XCTestCase {
         XCTAssertTrue(verified, "RS256 JWT signature failed verification")
     }
 
+    func testServiceAccountRejectsNonHTTPSTokenURI() async throws {
+        let (pkcs8PEM, _) = try generateTestPKCS8RSAKeyPair()
+        let credentials = ServiceAccountCredentials(
+            projectID: "proj-test",
+            clientEmail: "monitor@proj-test.iam.gserviceaccount.com",
+            privateKey: pkcs8PEM,
+            tokenURI: "http://evil.example.com/token"
+        )
+        let keychain = InMemoryKeychainStore()
+        try keychain.save(data: try JSONEncoder().encode(credentials), account: "sa:http")
+
+        let httpClient = MockHTTPClient { _ in
+            XCTFail("Should never POST signed JWT over cleartext HTTP")
+            return HTTPResponse(statusCode: 200, data: Data())
+        }
+        let saProvider = ServiceAccountTokenProvider(keychain: keychain, httpClient: httpClient)
+
+        do {
+            _ = try await saProvider.mintToken(keychainAccount: "sa:http")
+            XCTFail("Expected invalidServiceAccountKey for non-HTTPS token_uri")
+        } catch let error as AuthError {
+            guard case .invalidServiceAccountKey = error else {
+                XCTFail("Unexpected error: \(error)")
+                return
+            }
+        }
+    }
+
     private func generateTestPKCS8RSAKeyPair() throws -> (String, SecKey) {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/openssl")

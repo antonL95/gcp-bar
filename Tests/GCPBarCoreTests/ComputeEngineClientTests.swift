@@ -226,4 +226,88 @@ final class ComputeEngineClientTests: XCTestCase {
         XCTAssertEqual(snapshot.completedVMCount, 1)
         XCTAssertEqual(snapshot.completedMinutes, 15.0, accuracy: 0.001)
     }
+
+    func testIgnoresNonInstanceOpsSeedsLongRunningVMAndPairsReusedNameIntervals() async throws {
+        let now = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-11-10T12:00:00Z"))
+        let month = try XCTUnwrap(YearMonth(isoString: "2026-11"))
+
+        let instancesJSON = """
+        {
+          "items": {
+            "zones/europe-west4-a": {
+              "instances": [
+                {
+                  "id": "long-1",
+                  "name": "bastion",
+                  "status": "RUNNING",
+                  "zone": "https://www.googleapis.com/compute/v1/projects/p/zones/europe-west4-a",
+                  "machineType": "https://www.googleapis.com/compute/v1/projects/p/zones/europe-west4-a/machineTypes/e2-micro",
+                  "lastStartTimestamp": "2026-10-01T00:00:00Z"
+                }
+              ]
+            }
+          }
+        }
+        """
+
+        let operationsJSON = """
+        {
+          "items": {
+            "zones/europe-west4-a": {
+              "operations": [
+                {
+                  "operationType": "insert",
+                  "targetLink": "https://www.googleapis.com/compute/v1/projects/p/zones/europe-west4-a/disks/disk-1",
+                  "endTime": "2026-11-05T10:00:00Z"
+                },
+                {
+                  "operationType": "insert",
+                  "targetLink": "https://www.googleapis.com/compute/v1/projects/p/zones/europe-west4-a/instances/reused-vm",
+                  "endTime": "2026-11-02T10:00:00Z"
+                },
+                {
+                  "operationType": "delete",
+                  "targetLink": "https://www.googleapis.com/compute/v1/projects/p/zones/europe-west4-a/instances/reused-vm",
+                  "endTime": "2026-11-02T10:10:00Z"
+                },
+                {
+                  "operationType": "insert",
+                  "targetLink": "https://www.googleapis.com/compute/v1/projects/p/zones/europe-west4-a/instances/reused-vm",
+                  "endTime": "2026-11-08T10:00:00Z"
+                },
+                {
+                  "operationType": "delete",
+                  "targetLink": "https://www.googleapis.com/compute/v1/projects/p/zones/europe-west4-a/instances/reused-vm",
+                  "endTime": "2026-11-08T10:20:00Z"
+                }
+              ]
+            }
+          }
+        }
+        """
+
+        let http = ComputeStubHTTPClient { request in
+            let urlString = request.url?.absoluteString ?? ""
+            if urlString.contains("/aggregated/instances") {
+                return HTTPResponse(statusCode: 200, data: Data(instancesJSON.utf8))
+            }
+            return HTTPResponse(statusCode: 200, data: Data(operationsJSON.utf8))
+        }
+
+        let client = ComputeEngineClient(httpClient: http)
+        let snapshot = try await client.fetchMonthlyCompute(
+            projectID: "p",
+            month: month,
+            vmNamePrefix: "",
+            hourlyRateUSD: 0.06,
+            accessToken: "token",
+            now: now
+        )
+
+        XCTAssertEqual(snapshot.completedVMCount, 2)
+        XCTAssertEqual(snapshot.completedMinutes, 30.0, accuracy: 0.001)
+        XCTAssertEqual(snapshot.activeVMCount, 1)
+        let expectedBastionMinutes = now.timeIntervalSince(month.startDateUTC) / 60.0
+        XCTAssertEqual(snapshot.activeMinutes, expectedBastionMinutes, accuracy: 0.001)
+    }
 }

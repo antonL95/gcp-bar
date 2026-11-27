@@ -11,9 +11,9 @@ if [[ -n "${SWIFT_EXTRA_FLAGS:-}" ]]; then
 fi
 
 cd "${ROOT_DIR}"
-swift build -c release --scratch-path "${SCRATCH_PATH}" "${EXTRA_FLAGS[@]}"
+swift build -c release --scratch-path "${SCRATCH_PATH}" ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"}
 
-BIN_DIR="$(swift build -c release --scratch-path "${SCRATCH_PATH}" "${EXTRA_FLAGS[@]}" --show-bin-path)"
+BIN_DIR="$(swift build -c release --scratch-path "${SCRATCH_PATH}" ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"} --show-bin-path)"
 BIN_PATH="${BIN_DIR}/GCPBar"
 
 rm -rf "${APP_DIR}"
