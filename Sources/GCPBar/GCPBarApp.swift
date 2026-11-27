@@ -1,10 +1,36 @@
+import AppKit
+import GCPBarCore
 import SwiftUI
 
 @main
 struct GCPBarApp: App {
+    @StateObject private var store: MonitorStore
+
+    init() {
+        let monitorStore = MonitorStore()
+        _store = StateObject(wrappedValue: monitorStore)
+        monitorStore.startPolling()
+        Task { @MainActor in
+            await monitorStore.refreshNow()
+        }
+    }
+
     var body: some Scene {
-        MenuBarExtra("GCP") {
-            Text("GCP Bar")
+        MenuBarExtra {
+            PopoverView(store: store)
+                .frame(width: 340)
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: store.menuBarNeedsAttention ? "exclamationmark.triangle.fill" : "cloud.fill")
+                Text(store.menuBarTitle)
+                    .monospacedDigit()
+            }
+        }
+        .menuBarExtraStyle(.window)
+
+        Settings {
+            SettingsView(store: store)
+                .frame(width: 480, height: 420)
         }
     }
 }
