@@ -41,9 +41,11 @@ cp "${ROOT_DIR}/Resources/Info.plist" "${APP_DIR}/Contents/Info.plist"
 chmod +x "${APP_DIR}/Contents/MacOS/GCPBar"
 
 if [[ "${SIGN_IDENTITY}" == "-" ]]; then
-  codesign --force --deep --sign - "${APP_DIR}"
+  codesign --force --sign - "${APP_DIR}/Contents/MacOS/GCPBar"
+  codesign --force --sign - "${APP_DIR}"
 else
-  codesign --force --deep --options runtime --timestamp --sign "${SIGN_IDENTITY}" "${APP_DIR}"
+  codesign --force --options runtime --timestamp --sign "${SIGN_IDENTITY}" "${APP_DIR}/Contents/MacOS/GCPBar"
+  codesign --force --options runtime --timestamp --sign "${SIGN_IDENTITY}" "${APP_DIR}"
 fi
 codesign --verify --strict --verbose=2 "${APP_DIR}"
 
@@ -64,20 +66,32 @@ if [[ "${SIGN_IDENTITY}" != "-" ]]; then
   codesign --force --timestamp --sign "${SIGN_IDENTITY}" "${DMG_PATH}"
 fi
 
+notarize_and_staple() {
+  local auth_args=("$@")
+  local result_json
+  result_json="$(xcrun notarytool submit "${DMG_PATH}" "${auth_args[@]}" --wait --output-format json)"
+  echo "${result_json}"
+
+  local status submission_id
+  status="$(python3 -c 'import json, sys; print(json.load(sys.stdin).get("status", ""))' <<< "${result_json}")"
+  submission_id="$(python3 -c 'import json, sys; print(json.load(sys.stdin).get("id", ""))' <<< "${result_json}")"
+
+  if [[ "${status}" != "Accepted" ]]; then
+    echo "Notarization failed with status: ${status}"
+    if [[ -n "${submission_id}" ]]; then
+      xcrun notarytool log "${submission_id}" "${auth_args[@]}" || true
+    fi
+    exit 1
+  fi
+
+  xcrun stapler staple "${DMG_PATH}"
+  xcrun stapler validate "${DMG_PATH}"
+}
+
 if [[ -n "${ASC_KEY_PATH}" && -n "${ASC_KEY_ID}" && -n "${ASC_ISSUER_ID}" ]]; then
-  xcrun notarytool submit "${DMG_PATH}" \
-    --key "${ASC_KEY_PATH}" \
-    --key-id "${ASC_KEY_ID}" \
-    --issuer "${ASC_ISSUER_ID}" \
-    --wait
-  xcrun stapler staple "${DMG_PATH}"
-  xcrun stapler validate "${DMG_PATH}"
+  notarize_and_staple --key "${ASC_KEY_PATH}" --key-id "${ASC_KEY_ID}" --issuer "${ASC_ISSUER_ID}"
 elif [[ -n "${NOTARY_PROFILE}" ]]; then
-  xcrun notarytool submit "${DMG_PATH}" \
-    --keychain-profile "${NOTARY_PROFILE}" \
-    --wait
-  xcrun stapler staple "${DMG_PATH}"
-  xcrun stapler validate "${DMG_PATH}"
+  notarize_and_staple --keychain-profile "${NOTARY_PROFILE}"
 fi
 
 shasum -a 256 "${DMG_PATH}" > "${DMG_PATH}.sha256"
