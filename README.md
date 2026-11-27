@@ -47,7 +47,7 @@ Built in pure Swift and SwiftUI with zero third party dependencies and a native 
 2. Open the `.dmg` and drag **GCP Bar** into **Applications**.
 3. Launch **GCP Bar** from Applications.
 
-> **Note on unsigned builds:** Open source builds are ad hoc signed rather than Apple notarized. If macOS Gatekeeper blocks the first launch, clear the quarantine attribute once and open the app again:
+> **Note on unsigned or fork builds:** Official releases signed with an Apple Developer ID open without warnings. If you install an unsigned build from a fork, clear the quarantine attribute once and open the app again:
 > ```bash
 > xattr -cr /Applications/GCPBar.app
 > open /Applications/GCPBar.app
