@@ -1,0 +1,345 @@
+import XCTest
+@testable import GCPBarCore
+
+private actor StubTokenProvider: AccessTokenProviding {
+    var result: Result<String, Error>
+
+    init(result: Result<String, Error> = .success("ya29.stub")) {
+        self.result = result
+    }
+
+    func setResult(_ newResult: Result<String, Error>) {
+        result = newResult
+    }
+
+    func accessToken(for authMode: AuthMode) async throws -> String {
+        try result.get()
+    }
+
+    func invalidate(for authMode: AuthMode) async {}
+}
+
+private actor StubBillingClient: BigQueryBillingFetching {
+    var handler: @Sendable (YearMonth) throws -> BillingSnapshot
+
+    init(handler: @escaping @Sendable (YearMonth) throws -> BillingSnapshot) {
+        self.handler = handler
+    }
+
+    func setHandler(_ newHandler: @escaping @Sendable (YearMonth) throws -> BillingSnapshot) {
+        handler = newHandler
+    }
+
+    func fetchMonthlyBilling(
+        tableReference: BigQueryTableReference,
+        queryProjectID: String,
+        month: YearMonth,
+        accessToken: String
+    ) async throws -> BillingSnapshot {
+        try handler(month)
+    }
+}
+
+private actor StubComputeClient: ComputeEngineFetching {
+    var handler: @Sendable (YearMonth) throws -> ComputeSnapshot
+
+    init(handler: @escaping @Sendable (YearMonth) throws -> ComputeSnapshot) {
+        self.handler = handler
+    }
+
+    func setHandler(_ newHandler: @escaping @Sendable (YearMonth) throws -> ComputeSnapshot) {
+        handler = newHandler
+    }
+
+    func fetchMonthlyCompute(
+        projectID: String,
+        month: YearMonth,
+        vmNamePrefix: String,
+        hourlyRateUSD: Double,
+        accessToken: String,
+        now: Date
+    ) async throws -> ComputeSnapshot {
+        try handler(month)
+    }
+}
+
+private final class StubKeychain: KeychainStoring, @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [String: Data] = [:]
+
+    func save(data: Data, account: String) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        items[account] = data
+    }
+
+    func load(account: String) throws -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        return items[account]
+    }
+
+    func delete(account: String) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        items.removeValue(forKey: account)
+    }
+}
+
+@MainActor
+final class MonitorStoreTests: XCTestCase {
+    private func makeDefaults() throws -> (UserDefaults, String) {
+        let suite = "com.gcpbar.monitor.tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        return (defaults, suite)
+    }
+
+    func testMenuBarLabelUsesBigQuerySpendAndActiveVMCount() async throws {
+        let (defaults, suite) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let profile = Profile(
+            id: "gcloud:personal",
+            displayName: "personal",
+            projectID: "proj-1",
+            authMode: .gcloud(configurationName: "personal"),
+            isDiscovered: true
+        )
+        let profileStore = ProfileStore(userDefaults: defaults)
+        profileStore.saveSettings(
+            ProfileSettings(bigQueryTable: "proj-1.billing.export_v1"),
+            for: profile.id
+        )
+
+        let billingClient = StubBillingClient { month in
+            BillingSnapshot(
+                month: month,
+                currency: "USD",
+                totalNetCost: 14.32,
+                projects: [],
+                services: [],
+                fetchedAt: Date()
+            )
+        }
+        let computeClient = StubComputeClient { month in
+            ComputeSnapshot(
+                month: month,
+                runningVMs: [
+                    RunningVM(id: "1", name: "vm-1", zone: "europe-west4-a", machineType: "c3d-standard-4", startedAt: Date()),
+                    RunningVM(id: "2", name: "vm-2", zone: "europe-west4-a", machineType: "c3d-standard-4", startedAt: Date())
+                ],
+                completedVMCount: 1,
+                activeVMCount: 2,
+                completedMinutes: 10,
+                activeMinutes: 20,
+                totalMinutes: 30,
+                estimatedCostUSD: 0.14,
+                hourlyRateUSD: 0.059,
+                fetchedAt: Date()
+            )
+        }
+
+        let store = MonitorStore(
+            profileStore: profileStore,
+            keychain: StubKeychain(),
+            tokenProvider: StubTokenProvider(),
+            billingClient: billingClient,
+            computeClient: computeClient,
+            discoveredProfilesProvider: { [profile] }
+        )
+
+        await store.refreshNow()
+        XCTAssertEqual(store.menuBarTitle, "$14.32 · 2 VMs")
+
+        await store.updateActiveProfileSettings(ProfileSettings(bigQueryTable: nil))
+        await computeClient.setHandler { month in
+            ComputeSnapshot(
+                month: month,
+                runningVMs: [],
+                completedVMCount: 1,
+                activeVMCount: 0,
+                completedMinutes: 142,
+                activeMinutes: 0,
+                totalMinutes: 142,
+                estimatedCostUSD: 0.14,
+                hourlyRateUSD: 0.059,
+                fetchedAt: Date()
+            )
+        }
+        await store.refreshNow()
+        XCTAssertEqual(store.menuBarTitle, "~$0.14")
+    }
+
+    func testSelectingPastMonthKeepsMenuBarPinnedToCurrentMonth() async throws {
+        let (defaults, suite) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let currentMonth = YearMonth.current()
+        let previousMonth = currentMonth.previous()
+
+        let profile = Profile(
+            id: "gcloud:personal",
+            displayName: "personal",
+            projectID: "proj-1",
+            authMode: .gcloud(configurationName: "personal"),
+            isDiscovered: true
+        )
+        let profileStore = ProfileStore(userDefaults: defaults)
+        profileStore.saveSettings(
+            ProfileSettings(bigQueryTable: "proj-1.billing.export_v1"),
+            for: profile.id
+        )
+
+        let billingClient = StubBillingClient { month in
+            let amount = month == currentMonth ? 14.32 : 9.50
+            return BillingSnapshot(
+                month: month,
+                currency: "USD",
+                totalNetCost: amount,
+                projects: [],
+                services: [],
+                fetchedAt: Date()
+            )
+        }
+        let computeClient = StubComputeClient { month in
+            ComputeSnapshot(
+                month: month,
+                runningVMs: [],
+                completedVMCount: 0,
+                activeVMCount: 0,
+                completedMinutes: 0,
+                activeMinutes: 0,
+                totalMinutes: 0,
+                estimatedCostUSD: 0,
+                hourlyRateUSD: 0.059,
+                fetchedAt: Date()
+            )
+        }
+
+        let store = MonitorStore(
+            profileStore: profileStore,
+            keychain: StubKeychain(),
+            tokenProvider: StubTokenProvider(),
+            billingClient: billingClient,
+            computeClient: computeClient,
+            discoveredProfilesProvider: { [profile] }
+        )
+
+        await store.refreshNow()
+        XCTAssertEqual(store.menuBarTitle, "$14.32")
+
+        await store.selectMonth(previousMonth)
+        XCTAssertEqual(store.menuBarTitle, "$14.32")
+        if case .loaded(let snapshot) = store.popoverBilling {
+            XCTAssertEqual(snapshot.month, previousMonth)
+            XCTAssertEqual(snapshot.totalNetCost, 9.50, accuracy: 0.001)
+        } else {
+            XCTFail("Expected popoverBilling to be loaded for previous month")
+        }
+    }
+
+    func testPartialFailureAndStalePreservation() async throws {
+        let (defaults, suite) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let profile = Profile(
+            id: "gcloud:personal",
+            displayName: "personal",
+            projectID: "proj-1",
+            authMode: .gcloud(configurationName: "personal"),
+            isDiscovered: true
+        )
+        let profileStore = ProfileStore(userDefaults: defaults)
+        profileStore.saveSettings(
+            ProfileSettings(bigQueryTable: "proj-1.billing.export_v1"),
+            for: profile.id
+        )
+
+        let billingClient = StubBillingClient { month in
+            BillingSnapshot(
+                month: month,
+                currency: "USD",
+                totalNetCost: 10.0,
+                projects: [],
+                services: [],
+                fetchedAt: Date()
+            )
+        }
+        let computeClient = StubComputeClient { month in
+            ComputeSnapshot(
+                month: month,
+                runningVMs: [],
+                completedVMCount: 2,
+                activeVMCount: 0,
+                completedMinutes: 20,
+                activeMinutes: 0,
+                totalMinutes: 20,
+                estimatedCostUSD: 0.02,
+                hourlyRateUSD: 0.059,
+                fetchedAt: Date()
+            )
+        }
+
+        let store = MonitorStore(
+            profileStore: profileStore,
+            keychain: StubKeychain(),
+            tokenProvider: StubTokenProvider(),
+            billingClient: billingClient,
+            computeClient: computeClient,
+            discoveredProfilesProvider: { [profile] }
+        )
+
+        await store.refreshNow()
+
+        await billingClient.setHandler { _ in
+            throw URLError(.notConnectedToInternet)
+        }
+        await store.refreshNow()
+
+        if case .stale(let snapshot, _) = store.currentMonthBilling {
+            XCTAssertEqual(snapshot.totalNetCost, 10.0, accuracy: 0.001)
+        } else {
+            XCTFail("Expected stale BigQuery snapshot after transient network error")
+        }
+        if case .loaded = store.currentMonthCompute {
+        } else {
+            XCTFail("Expected Compute to stay loaded when BigQuery fails")
+        }
+    }
+
+    func testReauthErrorExposesCopyableGCloudCommand() async throws {
+        let (defaults, suite) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let profile = Profile(
+            id: "gcloud:personal",
+            displayName: "personal",
+            projectID: "proj-1",
+            authMode: .gcloud(configurationName: "personal"),
+            isDiscovered: true
+        )
+        let profileStore = ProfileStore(userDefaults: defaults)
+        profileStore.saveSettings(
+            ProfileSettings(bigQueryTable: "proj-1.billing.export_v1"),
+            for: profile.id
+        )
+
+        let store = MonitorStore(
+            profileStore: profileStore,
+            keychain: StubKeychain(),
+            tokenProvider: StubTokenProvider(result: .failure(AuthError.reauthRequired(configurationName: "personal"))),
+            billingClient: StubBillingClient { _ in throw GCPAPIError.unauthorized },
+            computeClient: StubComputeClient { _ in throw GCPAPIError.unauthorized },
+            discoveredProfilesProvider: { [profile] }
+        )
+
+        await store.refreshNow()
+
+        XCTAssertTrue(store.menuBarNeedsAttention)
+        if case .failed(_, let command) = store.currentMonthCompute {
+            XCTAssertEqual(command, "gcloud auth login --configuration=personal")
+        } else {
+            XCTFail("Expected failed compute state with reauthCommand")
+        }
+    }
+}
