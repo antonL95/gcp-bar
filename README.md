@@ -12,6 +12,15 @@
 
 </div>
 
+<p align="center">
+  <img src="docs/screenshots/popover-dark.png" alt="GCP Bar dark mode popover showing credits and projects" width="320" />
+  <img src="docs/screenshots/popover-light.png" alt="GCP Bar light mode popover showing spend by service" width="320" />
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/settings.png" alt="GCP Bar settings window" width="420" />
+</p>
+
 ---
 
 ## Why GCP Bar
