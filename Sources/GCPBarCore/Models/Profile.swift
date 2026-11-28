@@ -88,14 +88,29 @@ public struct GlobalSettings: Hashable, Codable, Sendable {
     public var bigQueryRefreshMinutes: Int
     public var computeRefreshMinutes: Int
     public var customGCloudPath: String?
+    public var automaticallyCheckForUpdates: Bool
+    public var automaticallyInstallUpdates: Bool
 
     public init(
         bigQueryRefreshMinutes: Int = 15,
         computeRefreshMinutes: Int = 5,
-        customGCloudPath: String? = nil
+        customGCloudPath: String? = nil,
+        automaticallyCheckForUpdates: Bool = true,
+        automaticallyInstallUpdates: Bool = false
     ) {
         self.bigQueryRefreshMinutes = bigQueryRefreshMinutes
         self.computeRefreshMinutes = computeRefreshMinutes
         self.customGCloudPath = customGCloudPath
+        self.automaticallyCheckForUpdates = automaticallyCheckForUpdates
+        self.automaticallyInstallUpdates = automaticallyInstallUpdates
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        bigQueryRefreshMinutes = try container.decodeIfPresent(Int.self, forKey: .bigQueryRefreshMinutes) ?? 15
+        computeRefreshMinutes = try container.decodeIfPresent(Int.self, forKey: .computeRefreshMinutes) ?? 5
+        customGCloudPath = try container.decodeIfPresent(String.self, forKey: .customGCloudPath)
+        automaticallyCheckForUpdates = try container.decodeIfPresent(Bool.self, forKey: .automaticallyCheckForUpdates) ?? true
+        automaticallyInstallUpdates = try container.decodeIfPresent(Bool.self, forKey: .automaticallyInstallUpdates) ?? false
     }
 }

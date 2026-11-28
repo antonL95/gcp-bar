@@ -112,6 +112,10 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         settingsItem.target = self
         menu.addItem(settingsItem)
 
+        let updateItem = NSMenuItem(title: "Check for Updates...", action: #selector(checkForUpdates), keyEquivalent: "")
+        updateItem.target = self
+        menu.addItem(updateItem)
+
         let consoleItem = NSMenuItem(title: "Open Billing Console", action: #selector(openBillingConsole), keyEquivalent: "")
         consoleItem.target = self
         menu.addItem(consoleItem)
@@ -132,6 +136,19 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
     @objc private func refreshNow() {
         Task { await store.refreshNow() }
+    }
+
+    @objc private func checkForUpdates() {
+        Task {
+            await store.checkForUpdates(manual: true)
+            if case .available = store.updateState {
+                if let button = statusItem.button, !popover.isShown {
+                    togglePopover(relativeTo: button)
+                }
+            } else {
+                openSettings()
+            }
+        }
     }
 
     @objc func openSettings() {

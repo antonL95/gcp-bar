@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="docs/logo.png" alt="GCP Bar logo" width="96" />
+
 # GCP Bar
 
 **A lightweight, native macOS menu bar monitor for Google Cloud spending, credits, and Compute Engine usage.**

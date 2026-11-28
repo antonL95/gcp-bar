@@ -16,6 +16,8 @@ struct SettingsView: View {
     @State private var bigQueryRefreshMinutes = 15
     @State private var computeRefreshMinutes = 5
     @State private var customGCloudPath = ""
+    @State private var automaticallyCheckForUpdates = true
+    @State private var automaticallyInstallUpdates = false
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
     @State private var statusMessage: String?
     @State private var errorMessage: String?
@@ -192,6 +194,49 @@ struct SettingsView: View {
                     }
             }
 
+            Section("Updates (v\(store.currentVersion))") {
+                Toggle("Automatically check for updates", isOn: $automaticallyCheckForUpdates)
+                Toggle("Automatically install updates", isOn: $automaticallyInstallUpdates)
+                    .disabled(!automaticallyCheckForUpdates)
+
+                HStack(spacing: 8) {
+                    Button("Check for Updates") {
+                        Task { await store.checkForUpdates(manual: true) }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    switch store.updateState {
+                    case .idle:
+                        EmptyView()
+                    case .checking:
+                        ProgressView().controlSize(.small)
+                    case .upToDate(let version):
+                        Text("Up to date (v\(version))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    case .available(let release):
+                        Button("Install \(release.tagName)") {
+                            Task { await store.installAvailableUpdate() }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    case .downloading, .installing:
+                        HStack(spacing: 4) {
+                            ProgressView().controlSize(.small)
+                            Text("Installing...")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    case .failed(let message):
+                        Text(message)
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                            .lineLimit(2)
+                    }
+                }
+            }
+
             HStack {
                 Button("Save General Settings") {
                     let updated = GlobalSettings(
@@ -199,7 +244,9 @@ struct SettingsView: View {
                         computeRefreshMinutes: computeRefreshMinutes,
                         customGCloudPath: customGCloudPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                             ? nil
-                            : customGCloudPath.trimmingCharacters(in: .whitespacesAndNewlines)
+                            : customGCloudPath.trimmingCharacters(in: .whitespacesAndNewlines),
+                        automaticallyCheckForUpdates: automaticallyCheckForUpdates,
+                        automaticallyInstallUpdates: automaticallyCheckForUpdates && automaticallyInstallUpdates
                     )
                     store.updateGlobalSettings(updated)
                     statusMessage = "General settings saved."
@@ -236,6 +283,8 @@ struct SettingsView: View {
         bigQueryRefreshMinutes = global.bigQueryRefreshMinutes
         computeRefreshMinutes = global.computeRefreshMinutes
         customGCloudPath = global.customGCloudPath ?? ""
+        automaticallyCheckForUpdates = global.automaticallyCheckForUpdates
+        automaticallyInstallUpdates = global.automaticallyInstallUpdates
         launchAtLogin = SMAppService.mainApp.status == .enabled
         statusMessage = nil
         errorMessage = nil

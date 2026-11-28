@@ -46,15 +46,19 @@ public final class MonitorStore: ObservableObject {
     @Published public private(set) var popoverBilling: SectionState<BillingSnapshot> = .idle
     @Published public private(set) var popoverCompute: SectionState<ComputeSnapshot> = .idle
     @Published public private(set) var globalSettings: GlobalSettings
+    @Published public private(set) var updateState: UpdateState = .idle
 
     private let profileStore: ProfileStore
     private let keychain: KeychainStoring
     private let tokenProvider: AccessTokenProviding
     private let billingClient: BigQueryBillingFetching
     private let computeClient: ComputeEngineFetching
+    private let updater: AppUpdating
+    private let currentVersionProvider: @Sendable () -> String
     private let discoveredProfilesProvider: @Sendable () -> [Profile]
     private var billingPollingTask: Task<Void, Never>?
     private var computePollingTask: Task<Void, Never>?
+    private var updatePollingTask: Task<Void, Never>?
     private var profileGeneration: UInt64 = 0
     private var popoverGeneration: UInt64 = 0
     private var discoveredTablesByProfileID: [String: BigQueryTableReference?] = [:]
@@ -65,10 +69,14 @@ public final class MonitorStore: ObservableObject {
         tokenProvider: AccessTokenProviding? = nil,
         billingClient: BigQueryBillingFetching = BigQueryBillingClient(),
         computeClient: ComputeEngineFetching = ComputeEngineClient(),
+        updater: AppUpdating = AppUpdater(),
+        currentVersionProvider: @escaping @Sendable () -> String = { AppUpdater.currentAppVersion() },
         discoveredProfilesProvider: @escaping @Sendable () -> [Profile] = { GCloudConfigDiscovery.discoverProfiles() }
     ) {
         self.profileStore = profileStore
         self.keychain = keychain
+        self.updater = updater
+        self.currentVersionProvider = currentVersionProvider
         let loadedGlobal = profileStore.loadGlobalSettings()
         self.globalSettings = loadedGlobal
         if let tokenProvider {
@@ -287,6 +295,46 @@ public final class MonitorStore: ObservableObject {
         }
     }
 
+    public var currentVersion: String {
+        currentVersionProvider()
+    }
+
+    public func checkForUpdates(manual: Bool = false) async {
+        if manual {
+            updateState = .checking
+        }
+        let version = currentVersionProvider()
+        do {
+            if let release = try await updater.checkForUpdates(currentVersion: version) {
+                updateState = .available(release)
+                if !manual && globalSettings.automaticallyInstallUpdates {
+                    await installAvailableUpdate()
+                }
+            } else if manual {
+                updateState = .upToDate(currentVersion: version)
+            }
+        } catch {
+            if manual {
+                updateState = .failed(error.localizedDescription)
+            }
+        }
+    }
+
+    public func installAvailableUpdate() async {
+        guard case .available(let release) = updateState else {
+            return
+        }
+        let appURL = Bundle.main.bundleURL
+        updateState = .downloading(release)
+        do {
+            updateState = .installing(release)
+            try await updater.downloadAndInstall(release: release, targetAppURL: appURL)
+            exit(0)
+        } catch {
+            updateState = .failed(error.localizedDescription)
+        }
+    }
+
     public func startPolling() {
         stopPolling()
         let bqInterval = max(1, globalSettings.bigQueryRefreshMinutes)
@@ -307,13 +355,28 @@ public final class MonitorStore: ObservableObject {
                 await self?.refreshCurrentMonth(includeBilling: false, includeCompute: true)
             }
         }
+
+        if globalSettings.automaticallyCheckForUpdates {
+            updatePollingTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 10 * 1_000_000_000)
+                if Task.isCancelled { return }
+                await self?.checkForUpdates(manual: false)
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 12 * 3600 * 1_000_000_000)
+                    if Task.isCancelled { break }
+                    await self?.checkForUpdates(manual: false)
+                }
+            }
+        }
     }
 
     public func stopPolling() {
         billingPollingTask?.cancel()
         computePollingTask?.cancel()
+        updatePollingTask?.cancel()
         billingPollingTask = nil
         computePollingTask = nil
+        updatePollingTask = nil
     }
 
     private func restartPolling() {

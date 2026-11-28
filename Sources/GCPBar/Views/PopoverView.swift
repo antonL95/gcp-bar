@@ -12,6 +12,9 @@ struct PopoverView: View {
                 .padding(.horizontal, 14)
                 .padding(.top, 14)
 
+            updateBanner
+                .padding(.horizontal, 14)
+
             if store.activeProfile == nil {
                 emptyProfilesState
                     .modernCard()
@@ -142,6 +145,44 @@ struct PopoverView: View {
                 }
                 .padding(.horizontal, 2)
             }
+        }
+    }
+
+    @ViewBuilder
+    private var updateBanner: some View {
+        switch store.updateState {
+        case .available(let release):
+            HStack(spacing: 8) {
+                Image(systemName: "arrow.down.circle.fill")
+                    .foregroundStyle(Color.accentColor)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Update available (\(release.tagName))")
+                        .font(.caption.weight(.semibold))
+                    Text("Click to download and relaunch")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Update") {
+                    Task { await store.installAvailableUpdate() }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.mini)
+            }
+            .modernCard(cornerRadius: 11)
+
+        case .downloading(let release), .installing(let release):
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                Text("Installing \(release.tagName)...")
+                    .font(.caption.weight(.medium))
+                Spacer()
+            }
+            .modernCard(cornerRadius: 11)
+
+        default:
+            EmptyView()
         }
     }
 
