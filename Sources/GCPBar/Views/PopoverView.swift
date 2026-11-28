@@ -4,9 +4,34 @@ import SwiftUI
 
 struct PopoverView: View {
     @ObservedObject var store: MonitorStore
-    let onOpenSettings: () -> Void
+    @ObservedObject var navigation: PopoverNavigationState
+    let onModalPresentationChanged: (Bool) -> Void
 
     var body: some View {
+        Group {
+            if navigation.page == .settings {
+                SettingsView(
+                    store: store,
+                    selectedTab: $navigation.settingsTab,
+                    onBack: {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            navigation.showDashboard()
+                        }
+                    },
+                    onModalPresentationChanged: onModalPresentationChanged
+                )
+            } else {
+                dashboardContent
+            }
+        }
+        .onAppear {
+            if case .idle = store.currentMonthCompute {
+                Task { await store.refreshNow() }
+            }
+        }
+    }
+
+    private var dashboardContent: some View {
         VStack(alignment: .leading, spacing: 10) {
             headerBar
                 .padding(.horizontal, 14)
@@ -45,11 +70,6 @@ struct PopoverView: View {
             footerBar
                 .padding(.horizontal, 14)
                 .padding(.bottom, 12)
-        }
-        .onAppear {
-            if case .idle = store.currentMonthCompute {
-                Task { await store.refreshNow() }
-            }
         }
     }
 
@@ -251,6 +271,8 @@ struct PopoverView: View {
     }
 
     private func openSettings() {
-        onOpenSettings()
+        withAnimation(.easeInOut(duration: 0.16)) {
+            navigation.showSettings()
+        }
     }
 }

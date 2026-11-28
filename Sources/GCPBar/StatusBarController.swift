@@ -3,12 +3,37 @@ import Combine
 import GCPBarCore
 import SwiftUI
 
+enum PopoverPage: Equatable {
+    case dashboard
+    case settings
+}
+
+enum SettingsTab: String, CaseIterable {
+    case profile = "Profile"
+    case general = "General"
+}
+
+@MainActor
+final class PopoverNavigationState: ObservableObject {
+    @Published var page: PopoverPage = .dashboard
+    @Published var settingsTab: SettingsTab = .profile
+
+    func showDashboard() {
+        page = .dashboard
+    }
+
+    func showSettings(tab: SettingsTab = .profile) {
+        settingsTab = tab
+        page = .settings
+    }
+}
+
 @MainActor
 final class StatusBarController: NSObject, NSMenuDelegate {
     private let store: MonitorStore
+    private let navigation = PopoverNavigationState()
     private let statusItem: NSStatusItem
     private let popover: NSPopover
-    private var settingsWindow: NSWindow?
     private var cancellables: Set<AnyCancellable> = []
 
     init(store: MonitorStore) {
@@ -29,12 +54,21 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         popover.contentViewController = NSHostingController(
             rootView: PopoverView(
                 store: store,
-                onOpenSettings: { [weak self] in
-                    self?.openSettings()
+                navigation: navigation,
+                onModalPresentationChanged: { [weak self] isPresenting in
+                    self?.setPopoverModalPresentation(isPresenting)
                 }
             )
             .frame(width: 372, height: 490)
         )
+    }
+
+    private func setPopoverModalPresentation(_ isPresenting: Bool) {
+        popover.behavior = isPresenting ? .applicationDefined : .transient
+        if !isPresenting && popover.isShown {
+            NSApp.activate(ignoringOtherApps: true)
+            popover.contentViewController?.view.window?.makeKey()
+        }
     }
 
     private func configureStatusButton() {
@@ -94,10 +128,17 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         if popover.isShown {
             popover.performClose(button)
         } else {
-            NSApp.activate(ignoringOtherApps: true)
-            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-            popover.contentViewController?.view.window?.makeKey()
+            navigation.showDashboard()
+            showPopover(relativeTo: button)
         }
+    }
+
+    private func showPopover(relativeTo button: NSStatusBarButton) {
+        NSApp.activate(ignoringOtherApps: true)
+        if !popover.isShown {
+            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        }
+        popover.contentViewController?.view.window?.makeKey()
     }
 
     private func showContextMenu(from button: NSStatusBarButton) {
@@ -142,39 +183,25 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         Task {
             await store.checkForUpdates(manual: true)
             if case .available = store.updateState {
-                if let button = statusItem.button, !popover.isShown {
-                    togglePopover(relativeTo: button)
+                navigation.showDashboard()
+                if let button = statusItem.button {
+                    showPopover(relativeTo: button)
                 }
             } else {
-                openSettings()
+                showSettingsInPopover(tab: .general)
             }
         }
     }
 
     @objc func openSettings() {
-        if popover.isShown {
-            popover.performClose(nil)
+        showSettingsInPopover(tab: .profile)
+    }
+
+    private func showSettingsInPopover(tab: SettingsTab) {
+        navigation.showSettings(tab: tab)
+        if let button = statusItem.button {
+            showPopover(relativeTo: button)
         }
-
-        if let existing = settingsWindow {
-            NSApp.activate(ignoringOtherApps: true)
-            existing.makeKeyAndOrderFront(nil)
-            return
-        }
-
-        let hostingController = NSHostingController(
-            rootView: SettingsView(store: store)
-                .frame(width: 480, height: 480)
-        )
-        let window = NSWindow(contentViewController: hostingController)
-        window.title = "GCP Bar Settings"
-        window.styleMask = [.titled, .closable]
-        window.isReleasedWhenClosed = false
-        window.center()
-        settingsWindow = window
-
-        NSApp.activate(ignoringOtherApps: true)
-        window.makeKeyAndOrderFront(nil)
     }
 
     @objc private func openBillingConsole() {

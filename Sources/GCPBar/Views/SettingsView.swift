@@ -6,6 +6,10 @@ import UniformTypeIdentifiers
 
 struct SettingsView: View {
     @ObservedObject var store: MonitorStore
+    @Binding var selectedTab: SettingsTab
+    let onBack: () -> Void
+    let onModalPresentationChanged: (Bool) -> Void
+
     @State private var bigQueryTable = ""
     @State private var bigQueryQueryProjectID = ""
     @State private var creditGrantMode: CreditGrantMode = .monthly
@@ -23,94 +27,168 @@ struct SettingsView: View {
     @State private var errorMessage: String?
 
     var body: some View {
-        TabView {
-            profileTab
-                .tabItem {
-                    Label("Profile", systemImage: "person.crop.circle")
-                }
+        VStack(alignment: .leading, spacing: 10) {
+            headerBar
+                .padding(.horizontal, 14)
+                .padding(.top, 14)
 
-            generalTab
-                .tabItem {
-                    Label("General", systemImage: "gearshape")
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 10) {
+                    if selectedTab == .profile {
+                        profileContent
+                    } else {
+                        generalContent
+                    }
                 }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            footerBar
+                .padding(.horizontal, 14)
+                .padding(.bottom, 12)
         }
-        .padding(16)
         .onAppear(perform: syncFromStore)
         .onChange(of: store.activeProfileID) { _ in
             syncFromStore()
         }
+        .onChange(of: selectedTab) { _ in
+            statusMessage = nil
+            errorMessage = nil
+        }
     }
 
-    private var profileTab: some View {
-        Form {
-            Section("Active Profile") {
-                if !store.profiles.isEmpty {
-                    Picker("Profile", selection: Binding(
-                        get: { store.activeProfileID ?? "" },
-                        set: { newID in
-                            Task { await store.selectProfile(newID) }
-                        }
-                    )) {
-                        ForEach(store.profiles) { profile in
-                            Text("\(profile.displayName) (\(profile.projectID))").tag(profile.id)
-                        }
+    private var headerBar: some View {
+        HStack(spacing: 8) {
+            Button(action: onBack) {
+                Image(systemName: "chevron.left")
+            }
+            .buttonStyle(ModernIconButtonStyle())
+            .help("Back")
+
+            Text("Settings")
+                .font(.system(.headline, design: .rounded))
+
+            Spacer()
+
+            Picker("Settings Tab", selection: $selectedTab) {
+                ForEach(SettingsTab.allCases, id: \.self) { tab in
+                    Text(tab.rawValue).tag(tab)
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .controlSize(.small)
+            .frame(width: 142)
+        }
+    }
+
+    @ViewBuilder
+    private var profileContent: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            sectionHeader("Active Profile", systemImage: "person.crop.circle.fill")
+
+            if !store.profiles.isEmpty {
+                Picker("Profile", selection: Binding(
+                    get: { store.activeProfileID ?? "" },
+                    set: { newID in
+                        Task { await store.selectProfile(newID) }
+                    }
+                )) {
+                    ForEach(store.profiles) { profile in
+                        Text("\(profile.displayName) (\(profile.projectID))").tag(profile.id)
                     }
                 }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .controlSize(.small)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
 
-                HStack {
-                    Button("Add Service Account Profile...") {
-                        importServiceAccount(attachToProfileID: nil)
-                    }
-                    if let active = store.activeProfile {
-                        if active.isDiscovered {
-                            if case .serviceAccount(_, let email) = store.effectiveAuthMode(for: active) {
-                                Button("Remove Attached Key") {
-                                    Task {
-                                        await store.detachServiceAccount(fromProfileID: active.id)
-                                        statusMessage = "Detached Service Account key (\(email))."
-                                    }
-                                }
-                            } else {
-                                Button("Attach Service Account Key...") {
-                                    importServiceAccount(attachToProfileID: active.id)
+            HStack(spacing: 6) {
+                Button("Add Service Account...") {
+                    importServiceAccount(attachToProfileID: nil)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                if let active = store.activeProfile {
+                    if active.isDiscovered {
+                        if case .serviceAccount(_, let email) = store.effectiveAuthMode(for: active) {
+                            Button("Remove Key") {
+                                Task {
+                                    await store.detachServiceAccount(fromProfileID: active.id)
+                                    statusMessage = "Detached key (\(email))."
                                 }
                             }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
                         } else {
-                            Button("Delete Profile", role: .destructive) {
-                                Task {
-                                    await store.removeServiceAccountProfile(active.id)
-                                    statusMessage = "Removed profile."
-                                }
+                            Button("Attach Key...") {
+                                importServiceAccount(attachToProfileID: active.id)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    } else {
+                        Button("Delete", role: .destructive) {
+                            Task {
+                                await store.removeServiceAccountProfile(active.id)
+                                statusMessage = "Removed profile."
                             }
                         }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
                     }
                 }
             }
+        }
+        .modernCard()
 
-            if store.activeProfile != nil {
-                Section("BigQuery Billing Export") {
-                    TextField("Table (project.dataset.table)", text: $bigQueryTable)
+        if store.activeProfile != nil {
+            VStack(alignment: .leading, spacing: 8) {
+                sectionHeader("BigQuery Billing Export", systemImage: "tablecells.fill")
+
+                labeledField("Table") {
+                    TextField("project.dataset.table", text: $bigQueryTable)
                         .textFieldStyle(.roundedBorder)
-                    TextField("Query Project ID (optional)", text: $bigQueryQueryProjectID)
-                        .textFieldStyle(.roundedBorder)
+                        .controlSize(.small)
                 }
 
-                Section("Credits Tracker (optional)") {
-                    Picker("Credit Type", selection: $creditGrantMode) {
-                        ForEach(CreditGrantMode.allCases, id: \.self) { mode in
-                            Text(mode.rawValue).tag(mode)
-                        }
-                    }
-                    .pickerStyle(.segmented)
+                labeledField("Query Project ID (optional)") {
+                    TextField("Defaults to profile project", text: $bigQueryQueryProjectID)
+                        .textFieldStyle(.roundedBorder)
+                        .controlSize(.small)
+                }
+            }
+            .modernCard()
 
-                    HStack {
+            VStack(alignment: .leading, spacing: 8) {
+                sectionHeader("Credits Tracker (optional)", systemImage: "giftcard.fill")
+
+                Picker("Credit Type", selection: $creditGrantMode) {
+                    ForEach(CreditGrantMode.allCases, id: \.self) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .controlSize(.small)
+
+                labeledField(
+                    creditGrantMode == .monthly
+                        ? "Monthly Allowance (USD)"
+                        : "Starting Credit Grant (USD)"
+                ) {
+                    HStack(spacing: 6) {
                         TextField(
-                            creditGrantMode == .monthly
-                                ? "Monthly Allowance in USD (e.g. 10 or 100)"
-                                : "Starting Credit Grant in USD (e.g. 300)",
+                            creditGrantMode == .monthly ? "e.g. 10 or 100" : "e.g. 300",
                             text: $creditGrantAmountString
                         )
                         .textFieldStyle(.roundedBorder)
+                        .controlSize(.small)
 
                         if creditGrantMode == .monthly {
                             Button("$10") { creditGrantAmountString = "10.00" }
@@ -121,152 +199,208 @@ struct SettingsView: View {
                                 .controlSize(.small)
                         }
                     }
+                }
 
-                    if creditGrantMode == .oneTime {
-                        TextField("Grant Start Date (YYYY-MM-DD)", text: $creditGrantStartDate)
+                if creditGrantMode == .oneTime {
+                    labeledField("Grant Start Date") {
+                        TextField("YYYY-MM-DD", text: $creditGrantStartDate)
                             .textFieldStyle(.roundedBorder)
-                    }
-                }
-
-                Section("Compute Engine Estimator") {
-                    TextField("VM Name Prefix (blank = all VMs)", text: $vmNamePrefix)
-                        .textFieldStyle(.roundedBorder)
-                    TextField("Estimated Hourly Rate (USD)", text: $hourlyRateString)
-                        .textFieldStyle(.roundedBorder)
-                }
-
-                HStack {
-                    Button("Save Profile Settings") {
-                        saveProfileSettings()
-                    }
-                    .buttonStyle(.borderedProminent)
-
-                    if let statusMessage {
-                        Text(statusMessage)
-                            .font(.caption)
-                            .foregroundStyle(.green)
-                    }
-                    if let errorMessage {
-                        Text(errorMessage)
-                            .font(.caption)
-                            .foregroundStyle(.red)
+                            .controlSize(.small)
                     }
                 }
             }
+            .modernCard()
+
+            VStack(alignment: .leading, spacing: 8) {
+                sectionHeader("Compute Engine Estimator", systemImage: "cpu.fill")
+
+                labeledField("VM Name Prefix (blank = all VMs)") {
+                    TextField("e.g. ghr-", text: $vmNamePrefix)
+                        .textFieldStyle(.roundedBorder)
+                        .controlSize(.small)
+                }
+
+                labeledField("Estimated Hourly Rate (USD)") {
+                    TextField("0.059", text: $hourlyRateString)
+                        .textFieldStyle(.roundedBorder)
+                        .controlSize(.small)
+                }
+            }
+            .modernCard()
         }
-        .formStyle(.grouped)
     }
 
-    private var generalTab: some View {
-        Form {
-            Section("Refresh Intervals") {
+    @ViewBuilder
+    private var generalContent: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            sectionHeader("Refresh Intervals", systemImage: "arrow.clockwise")
+
+            HStack {
+                Text("BigQuery")
+                    .font(.caption)
+                Spacer()
                 Stepper(
-                    "BigQuery refresh: every \(bigQueryRefreshMinutes) min",
+                    "\(bigQueryRefreshMinutes) min",
                     value: $bigQueryRefreshMinutes,
                     in: 5...120,
                     step: 5
                 )
+                .font(.caption)
+                .monospacedDigit()
+                .controlSize(.small)
+            }
+
+            HStack {
+                Text("Compute Engine")
+                    .font(.caption)
+                Spacer()
                 Stepper(
-                    "Compute refresh: every \(computeRefreshMinutes) min",
+                    "\(computeRefreshMinutes) min",
                     value: $computeRefreshMinutes,
                     in: 1...60,
                     step: 1
                 )
+                .font(.caption)
+                .monospacedDigit()
+                .controlSize(.small)
             }
+        }
+        .modernCard()
 
-            Section("System") {
-                TextField("Custom gcloud Path (optional)", text: $customGCloudPath)
+        VStack(alignment: .leading, spacing: 8) {
+            sectionHeader("System", systemImage: "desktopcomputer")
+
+            labeledField("Custom gcloud Path (optional)") {
+                TextField("/opt/homebrew/bin/gcloud", text: $customGCloudPath)
                     .textFieldStyle(.roundedBorder)
-
-                Toggle("Launch at login", isOn: $launchAtLogin)
-                    .onChange(of: launchAtLogin) { enabled in
-                        do {
-                            if enabled {
-                                try SMAppService.mainApp.register()
-                            } else {
-                                try SMAppService.mainApp.unregister()
-                            }
-                            errorMessage = nil
-                        } catch {
-                            errorMessage = "Could not update Launch at Login: \(error.localizedDescription)"
-                            launchAtLogin = SMAppService.mainApp.status == .enabled
-                        }
-                    }
-            }
-
-            Section("Updates (v\(store.currentVersion))") {
-                Toggle("Automatically check for updates", isOn: $automaticallyCheckForUpdates)
-                Toggle("Automatically install updates", isOn: $automaticallyInstallUpdates)
-                    .disabled(!automaticallyCheckForUpdates)
-
-                HStack(spacing: 8) {
-                    Button("Check for Updates") {
-                        Task { await store.checkForUpdates(manual: true) }
-                    }
-                    .buttonStyle(.bordered)
                     .controlSize(.small)
-
-                    switch store.updateState {
-                    case .idle:
-                        EmptyView()
-                    case .checking:
-                        ProgressView().controlSize(.small)
-                    case .upToDate(let version):
-                        Text("Up to date (v\(version))")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    case .available(let release):
-                        Button("Install \(release.tagName)") {
-                            Task { await store.installAvailableUpdate() }
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                    case .downloading, .installing:
-                        HStack(spacing: 4) {
-                            ProgressView().controlSize(.small)
-                            Text("Installing...")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    case .failed(let message):
-                        Text(message)
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                            .lineLimit(2)
-                    }
-                }
             }
 
-            HStack {
-                Button("Save General Settings") {
-                    let updated = GlobalSettings(
-                        bigQueryRefreshMinutes: bigQueryRefreshMinutes,
-                        computeRefreshMinutes: computeRefreshMinutes,
-                        customGCloudPath: customGCloudPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                            ? nil
-                            : customGCloudPath.trimmingCharacters(in: .whitespacesAndNewlines),
-                        automaticallyCheckForUpdates: automaticallyCheckForUpdates,
-                        automaticallyInstallUpdates: automaticallyCheckForUpdates && automaticallyInstallUpdates
-                    )
-                    store.updateGlobalSettings(updated)
-                    statusMessage = "General settings saved."
-                    errorMessage = nil
+            Toggle("Launch at login", isOn: $launchAtLogin)
+                .font(.caption)
+                .controlSize(.small)
+                .onChange(of: launchAtLogin) { enabled in
+                    do {
+                        if enabled {
+                            try SMAppService.mainApp.register()
+                        } else {
+                            try SMAppService.mainApp.unregister()
+                        }
+                        errorMessage = nil
+                    } catch {
+                        errorMessage = "Could not update Launch at Login: \(error.localizedDescription)"
+                        launchAtLogin = SMAppService.mainApp.status == .enabled
+                    }
                 }
-                .buttonStyle(.borderedProminent)
+        }
+        .modernCard()
 
-                if let statusMessage {
-                    Text(statusMessage)
-                        .font(.caption)
-                        .foregroundStyle(.green)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                sectionHeader("Updates", systemImage: "arrow.down.circle.fill")
+                Spacer()
+                Text("v\(store.currentVersion)")
+                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
+
+            Toggle("Automatically check for updates", isOn: $automaticallyCheckForUpdates)
+                .font(.caption)
+                .controlSize(.small)
+
+            Toggle("Automatically install updates", isOn: $automaticallyInstallUpdates)
+                .font(.caption)
+                .controlSize(.small)
+                .disabled(!automaticallyCheckForUpdates)
+
+            HStack(spacing: 8) {
+                Button("Check for Updates") {
+                    Task { await store.checkForUpdates(manual: true) }
                 }
-                if let errorMessage {
-                    Text(errorMessage)
-                        .font(.caption)
-                        .foregroundStyle(.red)
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                switch store.updateState {
+                case .idle:
+                    EmptyView()
+                case .checking:
+                    ProgressView().controlSize(.small)
+                case .upToDate(let version):
+                    Text("Up to date (v\(version))")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                case .available(let release):
+                    Button("Install \(release.tagName)") {
+                        Task { await store.installAvailableUpdate() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                case .downloading, .installing:
+                    HStack(spacing: 4) {
+                        ProgressView().controlSize(.small)
+                        Text("Installing...")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                case .failed(let message):
+                    Text(message)
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                        .lineLimit(2)
                 }
             }
         }
-        .formStyle(.grouped)
+        .modernCard()
+    }
+
+    private var footerBar: some View {
+        HStack(spacing: 8) {
+            if let errorMessage {
+                Text(errorMessage)
+                    .font(.caption2)
+                    .foregroundStyle(.red)
+                    .lineLimit(2)
+            } else if let statusMessage {
+                Text(statusMessage)
+                    .font(.caption2)
+                    .foregroundStyle(.green)
+                    .lineLimit(1)
+            }
+
+            Spacer()
+
+            if selectedTab == .profile {
+                if store.activeProfile != nil {
+                    Button("Save Profile") {
+                        saveProfileSettings()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+            } else {
+                Button("Save General") {
+                    saveGeneralSettings()
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            }
+        }
+        .padding(.horizontal, 4)
+    }
+
+    private func sectionHeader(_ title: String, systemImage: String) -> some View {
+        Label(title, systemImage: systemImage)
+            .font(.system(.caption, design: .rounded, weight: .semibold))
+            .foregroundStyle(.secondary)
+    }
+
+    private func labeledField<Content: View>(_ label: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            content()
+        }
     }
 
     private func syncFromStore() {
@@ -287,6 +421,20 @@ struct SettingsView: View {
         automaticallyInstallUpdates = global.automaticallyInstallUpdates
         launchAtLogin = SMAppService.mainApp.status == .enabled
         statusMessage = nil
+        errorMessage = nil
+    }
+
+    private func saveGeneralSettings() {
+        let trimmedGCloud = customGCloudPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let updated = GlobalSettings(
+            bigQueryRefreshMinutes: bigQueryRefreshMinutes,
+            computeRefreshMinutes: computeRefreshMinutes,
+            customGCloudPath: trimmedGCloud.isEmpty ? nil : trimmedGCloud,
+            automaticallyCheckForUpdates: automaticallyCheckForUpdates,
+            automaticallyInstallUpdates: automaticallyCheckForUpdates && automaticallyInstallUpdates
+        )
+        store.updateGlobalSettings(updated)
+        statusMessage = "General settings saved."
         errorMessage = nil
     }
 
@@ -360,7 +508,11 @@ struct SettingsView: View {
         panel.canChooseDirectories = false
         panel.title = "Select GCP Service Account JSON Key"
 
-        guard panel.runModal() == .OK, let url = panel.url else {
+        onModalPresentationChanged(true)
+        let response = panel.runModal()
+        onModalPresentationChanged(false)
+
+        guard response == .OK, let url = panel.url else {
             return
         }
 
@@ -369,11 +521,11 @@ struct SettingsView: View {
             Task {
                 do {
                     try await store.importServiceAccountJSON(data: data, attachToProfileID: attachToProfileID)
-                    statusMessage = "Service Account key imported to Keychain."
+                    statusMessage = "Service Account key imported."
                     errorMessage = nil
                     syncFromStore()
                 } catch {
-                    errorMessage = "Failed to import Service Account key: \(error.localizedDescription)"
+                    errorMessage = "Failed to import key: \(error.localizedDescription)"
                     statusMessage = nil
                 }
             }
