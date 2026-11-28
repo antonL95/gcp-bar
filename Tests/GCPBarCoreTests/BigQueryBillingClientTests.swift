@@ -279,9 +279,216 @@ final class BigQueryBillingClientTests: XCTestCase {
         let balance = try XCTUnwrap(snapshot.creditBalance)
         XCTAssertTrue(balance.isMonthly)
         XCTAssertNil(balance.startDate)
+        XCTAssertEqual(balance.currency, "USD")
         XCTAssertEqual(balance.grantAmount, 10.0, accuracy: 0.001)
         XCTAssertEqual(balance.creditsUsed, 6.50, accuracy: 0.001)
         XCTAssertEqual(balance.remainingAmount, 3.50, accuracy: 0.001)
+    }
+
+    func testTracksMonthlyUSDCreditGrantSeparatelyFromNonUSDBillingCurrency() async throws {
+        let monthlyJSON = """
+        {
+          "jobComplete": true,
+          "rows": [
+            {
+              "f": [
+                { "v": "proj-a" },
+                { "v": "Alpha" },
+                { "v": "Compute Engine" },
+                { "v": "CZK" },
+                { "v": "240.00" },
+                { "v": "-240.00" },
+                { "v": "0.00" },
+                { "v": "60" },
+                { "v": "seconds" },
+                { "v": "-10.00" }
+              ]
+            }
+          ]
+        }
+        """
+        let creditsBreakdownJSON = """
+        {
+          "jobComplete": true,
+          "rows": [
+            { "f": [{ "v": "Google AI Pro Monthly Credit" }, { "v": "PROMOTION" }, { "v": "-192.00" }, { "v": "-8.00" }] },
+            { "f": [{ "v": "Free Tier" }, { "v": "FREE_TIER" }, { "v": "-48.00" }, { "v": "-2.00" }] }
+          ]
+        }
+        """
+
+        let http = StubHTTPClient { request in
+            let body = String(data: request.httpBody ?? Data(), encoding: .utf8) ?? ""
+            if body.contains("credit_type") {
+                return HTTPResponse(statusCode: 200, data: Data(creditsBreakdownJSON.utf8))
+            }
+            return HTTPResponse(statusCode: 200, data: Data(monthlyJSON.utf8))
+        }
+
+        let client = BigQueryBillingClient(httpClient: http)
+        let table = try BigQueryTableReference(rawValue: "billing-proj.billing_export.gcp_billing_export_v1_123456")
+        let month = try XCTUnwrap(YearMonth(isoString: "2026-11"))
+        let grant = try CreditGrantConfig.monthly(amount: 30.0)
+
+        let snapshot = try await client.fetchMonthlyBilling(
+            tableReference: table,
+            queryProjectID: "query-proj",
+            month: month,
+            creditGrant: grant,
+            accessToken: "ya29.token"
+        )
+
+        XCTAssertEqual(snapshot.currency, "CZK")
+        XCTAssertEqual(snapshot.grossCost, 240.0, accuracy: 0.001)
+        XCTAssertEqual(snapshot.creditsTotal, -240.0, accuracy: 0.001)
+        XCTAssertEqual(snapshot.totalNetCost, 0.0, accuracy: 0.001)
+        XCTAssertEqual(snapshot.creditItems[0].amount, -192.0, accuracy: 0.001)
+        XCTAssertEqual(snapshot.creditItems[0].amountUSD, -8.0, accuracy: 0.001)
+
+        let balance = try XCTUnwrap(snapshot.creditBalance)
+        XCTAssertEqual(balance.currency, "USD")
+        XCTAssertEqual(balance.grantAmount, 30.0, accuracy: 0.001)
+        XCTAssertEqual(balance.creditsUsed, 8.0, accuracy: 0.001)
+        XCTAssertEqual(balance.remainingAmount, 22.0, accuracy: 0.001)
+
+        let requests = await http.requests
+        let queries = requests.compactMap { request -> String? in
+            guard let body = request.httpBody,
+                  let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else {
+                return nil
+            }
+            return obj["query"] as? String
+        }
+        XCTAssertEqual(queries.count, 2)
+        XCTAssertTrue(queries.allSatisfy { $0.contains("currency_conversion_rate") })
+    }
+
+    func testMonthlyUSDCreditFallbackUsesCreditsTotalUSDWhenNoPromotionItems() async throws {
+        let monthlyJSON = """
+        {
+          "jobComplete": true,
+          "rows": [
+            {
+              "f": [
+                { "v": "proj-a" },
+                { "v": "Alpha" },
+                { "v": "Compute Engine" },
+                { "v": "CZK" },
+                { "v": "240.00" },
+                { "v": "-240.00" },
+                { "v": "0.00" },
+                { "v": "60" },
+                { "v": "seconds" },
+                { "v": "-10.00" }
+              ]
+            }
+          ]
+        }
+        """
+        let emptyCreditsJSON = """
+        {
+          "jobComplete": true,
+          "rows": []
+        }
+        """
+
+        let http = StubHTTPClient { request in
+            let body = String(data: request.httpBody ?? Data(), encoding: .utf8) ?? ""
+            if body.contains("credit_type") {
+                return HTTPResponse(statusCode: 200, data: Data(emptyCreditsJSON.utf8))
+            }
+            return HTTPResponse(statusCode: 200, data: Data(monthlyJSON.utf8))
+        }
+
+        let client = BigQueryBillingClient(httpClient: http)
+        let table = try BigQueryTableReference(rawValue: "billing-proj.billing_export.gcp_billing_export_v1_123456")
+        let month = try XCTUnwrap(YearMonth(isoString: "2026-11"))
+        let grant = try CreditGrantConfig.monthly(amount: 30.0)
+
+        let snapshot = try await client.fetchMonthlyBilling(
+            tableReference: table,
+            queryProjectID: "query-proj",
+            month: month,
+            creditGrant: grant,
+            accessToken: "ya29.token"
+        )
+
+        let balance = try XCTUnwrap(snapshot.creditBalance)
+        XCTAssertEqual(balance.currency, "USD")
+        XCTAssertEqual(balance.creditsUsed, 10.0, accuracy: 0.001)
+        XCTAssertEqual(balance.remainingAmount, 20.0, accuracy: 0.001)
+    }
+
+    func testOneTimeUSDCreditGrantQueryConvertsUsingCurrencyConversionRate() async throws {
+        let monthlyJSON = """
+        {
+          "jobComplete": true,
+          "rows": [
+            {
+              "f": [
+                { "v": "proj-a" },
+                { "v": "Alpha" },
+                { "v": "Compute Engine" },
+                { "v": "CZK" },
+                { "v": "240.00" },
+                { "v": "-240.00" },
+                { "v": "0.00" },
+                { "v": "60" },
+                { "v": "seconds" },
+                { "v": "-10.00" }
+              ]
+            }
+          ]
+        }
+        """
+        let grantCreditsUSDJSON = """
+        {
+          "jobComplete": true,
+          "rows": [
+            { "f": [{ "v": "-12.50" }] }
+          ]
+        }
+        """
+
+        let http = StubHTTPClient { request in
+            let body = String(data: request.httpBody ?? Data(), encoding: .utf8) ?? ""
+            if body.contains("@grant_start") {
+                return HTTPResponse(statusCode: 200, data: Data(grantCreditsUSDJSON.utf8))
+            }
+            return HTTPResponse(statusCode: 200, data: Data(monthlyJSON.utf8))
+        }
+
+        let client = BigQueryBillingClient(httpClient: http)
+        let table = try BigQueryTableReference(rawValue: "billing-proj.billing_export.gcp_billing_export_v1_123456")
+        let month = try XCTUnwrap(YearMonth(isoString: "2026-11"))
+        let grant = try CreditGrantConfig.oneTime(amount: 300.0, startDate: "2026-10-01")
+
+        let snapshot = try await client.fetchMonthlyBilling(
+            tableReference: table,
+            queryProjectID: "query-proj",
+            month: month,
+            creditGrant: grant,
+            accessToken: "ya29.token"
+        )
+
+        XCTAssertEqual(snapshot.currency, "CZK")
+        let balance = try XCTUnwrap(snapshot.creditBalance)
+        XCTAssertEqual(balance.currency, "USD")
+        XCTAssertEqual(balance.grantAmount, 300.0, accuracy: 0.001)
+        XCTAssertEqual(balance.creditsUsed, 12.50, accuracy: 0.001)
+        XCTAssertEqual(balance.remainingAmount, 287.50, accuracy: 0.001)
+
+        let requests = await http.requests
+        let grantQuery = requests.compactMap { request -> String? in
+            guard let body = request.httpBody,
+                  let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                  let sql = obj["query"] as? String,
+                  sql.contains("@grant_start") else {
+                return nil
+            }
+            return sql
+        }.first
+        XCTAssertTrue(try XCTUnwrap(grantQuery).contains("currency_conversion_rate"))
     }
 
     func testAutoDiscoversBillingExportTableAcrossAccessibleProjects() async throws {

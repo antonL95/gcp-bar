@@ -67,12 +67,14 @@ public struct CreditItem: Identifiable, Hashable, Codable, Sendable {
     public let name: String
     public let type: String
     public let amount: Double
+    public let amountUSD: Double
 
-    public init(id: String, name: String, type: String, amount: Double) {
+    public init(id: String, name: String, type: String, amount: Double, amountUSD: Double? = nil) {
         self.id = id
         self.name = name
         self.type = type
         self.amount = amount
+        self.amountUSD = amountUSD ?? amount
     }
 }
 
@@ -117,6 +119,7 @@ public struct CreditBalance: Hashable, Codable, Sendable {
     public let grantAmount: Double
     public let creditsUsed: Double
     public let remainingAmount: Double
+    public let currency: String
     public let isMonthly: Bool
     public let startDate: String?
 
@@ -124,12 +127,14 @@ public struct CreditBalance: Hashable, Codable, Sendable {
         grantAmount: Double,
         creditsUsed: Double,
         remainingAmount: Double,
+        currency: String = "USD",
         isMonthly: Bool = false,
         startDate: String? = nil
     ) {
         self.grantAmount = grantAmount
         self.creditsUsed = creditsUsed
         self.remainingAmount = remainingAmount
+        self.currency = currency
         self.isMonthly = isMonthly
         self.startDate = startDate
     }

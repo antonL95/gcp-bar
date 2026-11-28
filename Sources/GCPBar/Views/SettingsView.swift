@@ -106,8 +106,8 @@ struct SettingsView: View {
                     HStack {
                         TextField(
                             creditGrantMode == .monthly
-                                ? "Monthly Allowance (e.g. 10 or 100)"
-                                : "Starting Credit Grant (e.g. 300)",
+                                ? "Monthly Allowance in USD (e.g. 10 or 100)"
+                                : "Starting Credit Grant in USD (e.g. 300)",
                             text: $creditGrantAmountString
                         )
                         .textFieldStyle(.roundedBorder)

@@ -156,7 +156,7 @@ struct BillingSectionView: View {
                             Text(balance.isMonthly ? "Monthly credits left" : "Est. credits left")
                                 .font(.caption.weight(.medium))
                             Spacer()
-                            Text("\(MonitorStore.formatCurrency(balance.remainingAmount, currency: snapshot.currency)) / \(MonitorStore.formatCurrency(balance.grantAmount, currency: snapshot.currency))")
+                            Text("\(MonitorStore.formatCurrency(balance.remainingAmount, currency: balance.currency)) / \(MonitorStore.formatCurrency(balance.grantAmount, currency: balance.currency))")
                                 .font(.caption.weight(.semibold))
                                 .monospacedDigit()
                                 .foregroundStyle(balance.remainingAmount > 0 ? Color.green : Color.orange)
@@ -175,11 +175,11 @@ struct BillingSectionView: View {
                         .frame(height: 5)
 
                         if balance.isMonthly {
-                            Text("Used \(MonitorStore.formatCurrency(balance.creditsUsed, currency: snapshot.currency)) this month · resets monthly")
+                            Text("Used \(MonitorStore.formatCurrency(balance.creditsUsed, currency: balance.currency)) this month · resets monthly")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         } else if let startDate = balance.startDate {
-                            Text("Used \(MonitorStore.formatCurrency(balance.creditsUsed, currency: snapshot.currency)) since \(startDate)")
+                            Text("Used \(MonitorStore.formatCurrency(balance.creditsUsed, currency: balance.currency)) since \(startDate)")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }

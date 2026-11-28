@@ -214,7 +214,7 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
         let rows = try await monthlyRowsTask
         let oneTimeBalance = try await oneTimeBalanceTask
 
-        let preliminary = buildSnapshot(
+        let (preliminary, creditsTotalUSD) = buildSnapshot(
             from: rows,
             month: month,
             creditItems: [],
@@ -236,15 +236,16 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
 
         let resolvedBalance: CreditBalance?
         if let creditGrant, creditGrant.mode == .monthly {
-            let promoSum = creditItems
+            let promoSumUSD = creditItems
                 .filter { $0.type.uppercased() == "PROMOTION" }
-                .reduce(0.0) { $0 + $1.amount }
-            let rawUsed = promoSum < 0 ? -promoSum : max(0.0, -preliminary.creditsTotal)
-            let remaining = max(0.0, creditGrant.amount - rawUsed)
+                .reduce(0.0) { $0 + $1.amountUSD }
+            let rawUsedUSD = promoSumUSD < 0 ? -promoSumUSD : max(0.0, -creditsTotalUSD)
+            let remainingUSD = max(0.0, creditGrant.amount - rawUsedUSD)
             resolvedBalance = CreditBalance(
                 grantAmount: creditGrant.amount,
-                creditsUsed: rawUsed,
-                remainingAmount: remaining,
+                creditsUsed: rawUsedUSD,
+                remainingAmount: remainingUSD,
+                currency: "USD",
                 isMonthly: true,
                 startDate: nil
             )
@@ -301,8 +302,9 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
             let name = row.f[0].v.flatMap { $0.isEmpty ? nil : $0 } ?? "Credit"
             let type = row.f[1].v.flatMap { $0.isEmpty ? nil : $0 } ?? "OTHER"
             let amount = row.f[2].v.flatMap(Double.init) ?? 0.0
+            let amountUSD = row.f.count >= 4 ? (row.f[3].v.flatMap(Double.init) ?? amount) : amount
             guard abs(amount) > 0.0001 else { return nil }
-            return CreditItem(id: "\(type):\(name)", name: name, type: type, amount: amount)
+            return CreditItem(id: "\(type):\(name)", name: name, type: type, amount: amount, amountUSD: amountUSD)
         }
         .sorted { $0.amount < $1.amount }
     }
@@ -326,7 +328,8 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
         SELECT
           IFNULL(NULLIF(c.full_name, ''), IFNULL(NULLIF(c.name, ''), 'Credit')) AS credit_name,
           IFNULL(c.type, 'OTHER') AS credit_type,
-          IFNULL(SUM(c.amount), 0) AS credit_amount
+          IFNULL(SUM(c.amount), 0) AS credit_amount,
+          IFNULL(SUM(SAFE_DIVIDE(c.amount, IF(currency_conversion_rate > 0, currency_conversion_rate, 1))), 0) AS credit_amount_usd
         FROM \(tableReference.qualifiedSQLIdentifier), UNNEST(credits) AS c
         WHERE invoice.month = @invoice_month\(partitionClause)
         GROUP BY credit_name, credit_type
@@ -422,6 +425,7 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
             grantAmount: amount,
             creditsUsed: creditsUsed,
             remainingAmount: remaining,
+            currency: "USD",
             isMonthly: false,
             startDate: startDate
         )
@@ -452,7 +456,8 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
           IFNULL(SUM((SELECT SUM(c.amount) FROM UNNEST(credits) c)), 0) AS credits_total,
           IFNULL(SUM(cost), 0) + IFNULL(SUM((SELECT SUM(c.amount) FROM UNNEST(credits) c)), 0) AS net_cost,
           SUM(usage.amount) AS usage_amount,
-          usage.unit AS usage_unit
+          usage.unit AS usage_unit,
+          IFNULL(SUM(SAFE_DIVIDE((SELECT SUM(c.amount) FROM UNNEST(credits) c), IF(currency_conversion_rate > 0, currency_conversion_rate, 1))), 0) AS credits_total_usd
         FROM \(tableReference.qualifiedSQLIdentifier)
         WHERE invoice.month = @invoice_month\(partitionClause)
         GROUP BY project_id, project_name, service_description, currency, usage_unit
@@ -495,7 +500,7 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
 
         let sql = """
         SELECT
-          IFNULL(SUM((SELECT SUM(c.amount) FROM UNNEST(credits) c)), 0) AS total_credits
+          IFNULL(SUM(SAFE_DIVIDE((SELECT SUM(c.amount) FROM UNNEST(credits) c), IF(currency_conversion_rate > 0, currency_conversion_rate, 1))), 0) AS total_credits_usd
         FROM \(tableReference.qualifiedSQLIdentifier)
         WHERE usage_start_time >= TIMESTAMP(@grant_start)\(partitionClause)
         """
@@ -649,10 +654,11 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
         creditItems: [CreditItem],
         creditBalance: CreditBalance?,
         fetchedAt: Date
-    ) -> BillingSnapshot {
+    ) -> (BillingSnapshot, Double) {
         var currency = "USD"
         var grossCost = 0.0
         var creditsTotal = 0.0
+        var creditsTotalUSD = 0.0
         var totalNetCost = 0.0
 
         struct ServiceAccumulator {
@@ -686,9 +692,11 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
             let netCost = row.f[6].v.flatMap(Double.init) ?? (rowGross + rowCredits)
             let usageAmount = row.f[7].v.flatMap(Double.init) ?? 0.0
             let usageUnit = row.f[8].v
+            let rowCreditsUSD = row.f.count >= 10 ? (row.f[9].v.flatMap(Double.init) ?? rowCredits) : rowCredits
 
             grossCost += rowGross
             creditsTotal += rowCredits
+            creditsTotalUSD += rowCreditsUSD
             totalNetCost += netCost
 
             let projectKey = projectID ?? "__account_credits__"
@@ -805,7 +813,7 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
                 return $0.grossCost > $1.grossCost
             }
 
-        return BillingSnapshot(
+        let snapshot = BillingSnapshot(
             month: month,
             currency: currency,
             grossCost: grossCost,
@@ -817,6 +825,7 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
             services: services,
             fetchedAt: fetchedAt
         )
+        return (snapshot, creditsTotalUSD)
     }
 
     private struct BigQueryQueryResponse: Decodable {
