@@ -68,6 +68,24 @@ final class AuthTests: XCTestCase {
         XCTAssertEqual(token, "ya29.test-token")
     }
 
+    func testProcessRunnerPrependsHomebrewPathsAndSetsCloudSDKPython() {
+        let baseEnv = ["PATH": "/usr/bin:/bin"]
+        let env = FoundationProcessRunner.augmentedEnvironment(
+            base: baseEnv,
+            isExecutable: { path in path == "/opt/homebrew/bin/python3" }
+        )
+        let path = env["PATH"] ?? ""
+        XCTAssertTrue(path.hasPrefix("/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:"))
+        XCTAssertTrue(path.hasSuffix("/usr/bin:/bin"))
+        XCTAssertEqual(env["CLOUDSDK_PYTHON"], "/opt/homebrew/bin/python3")
+
+        let preserved = FoundationProcessRunner.augmentedEnvironment(
+            base: ["PATH": "/usr/bin", "CLOUDSDK_PYTHON": "/custom/python3"],
+            isExecutable: { _ in true }
+        )
+        XCTAssertEqual(preserved["CLOUDSDK_PYTHON"], "/custom/python3")
+    }
+
     func testGCloudTokenProviderDetectsReauthRequired() async throws {
         let runner = MockProcessRunner { _, _ in
             ProcessOutput(

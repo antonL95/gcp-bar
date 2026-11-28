@@ -19,11 +19,38 @@ public protocol ProcessRunning: Sendable {
 public struct FoundationProcessRunner: ProcessRunning {
     public init() {}
 
+    public static func augmentedEnvironment(
+        base: [String: String] = ProcessInfo.processInfo.environment,
+        isExecutable: (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) }
+    ) -> [String: String] {
+        var env = base
+        let extraPaths = ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin"]
+        let existingPath = env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
+        let existingParts = Set(existingPath.split(separator: ":").map(String.init))
+        let missing = extraPaths.filter { !existingParts.contains($0) }
+        if !missing.isEmpty {
+            env["PATH"] = (missing + [existingPath]).joined(separator: ":")
+        }
+
+        if env["CLOUDSDK_PYTHON"]?.isEmpty != false {
+            let pythonCandidates = [
+                "/opt/homebrew/bin/python3",
+                "/usr/local/bin/python3"
+            ]
+            if let found = pythonCandidates.first(where: isExecutable) {
+                env["CLOUDSDK_PYTHON"] = found
+            }
+        }
+        return env
+    }
+
     public func run(executableURL: URL, arguments: [String]) async throws -> ProcessOutput {
         try await withCheckedThrowingContinuation { continuation in
             let process = Process()
             process.executableURL = executableURL
             process.arguments = arguments
+            process.environment = Self.augmentedEnvironment()
+            process.standardInput = FileHandle.nullDevice
 
             let stdoutPipe = Pipe()
             let stderrPipe = Pipe()
