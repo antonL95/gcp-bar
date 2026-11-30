@@ -78,65 +78,74 @@ public struct CreditItem: Identifiable, Hashable, Codable, Sendable {
     }
 }
 
-public struct CreditGrantConfig: Hashable, Codable, Sendable {
-    public let mode: CreditGrantMode
-    public let amount: Double
-    public let startDate: String?
+public enum CreditGrantConfig: Hashable, Codable, Sendable {
+    case monthly(amount: Double)
+    case oneTime(amount: Double, startDate: String)
 
-    private init(mode: CreditGrantMode, amount: Double, startDate: String?) {
-        self.mode = mode
-        self.amount = amount
-        self.startDate = startDate
-    }
-
-    public static func monthly(amount: Double) throws -> CreditGrantConfig {
+    public init(mode: CreditGrantMode, amount: Double, startDate: String?) throws {
         guard amount > 0 else {
             throw BigQueryValidationError.invalidCreditGrant
         }
-        return CreditGrantConfig(mode: .monthly, amount: amount, startDate: nil)
+        switch mode {
+        case .monthly:
+            self = .monthly(amount: amount)
+        case .oneTime:
+            let trimmed = startDate?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard Self.isValidDate(trimmed) else {
+                throw BigQueryValidationError.invalidCreditGrant
+            }
+            self = .oneTime(amount: amount, startDate: trimmed)
+        }
     }
 
-    public static func oneTime(amount: Double, startDate: String) throws -> CreditGrantConfig {
-        let trimmed = startDate.trimmingCharacters(in: .whitespacesAndNewlines)
-        let pattern = #"^\d{4}-\d{2}-\d{2}$"#
-        guard amount > 0,
-              trimmed.range(of: pattern, options: .regularExpression) != nil else {
-            throw BigQueryValidationError.invalidCreditGrant
+    public var mode: CreditGrantMode {
+        switch self {
+        case .monthly: return .monthly
+        case .oneTime: return .oneTime
+        }
+    }
+
+    public var amount: Double {
+        switch self {
+        case .monthly(let amount), .oneTime(let amount, _): return amount
+        }
+    }
+
+    public var startDate: String? {
+        switch self {
+        case .monthly: return nil
+        case .oneTime(_, let startDate): return startDate
+        }
+    }
+
+    private static func isValidDate(_ value: String) -> Bool {
+        guard value.range(of: #"^\d{4}-\d{2}-\d{2}$"#, options: .regularExpression) != nil else {
+            return false
         }
         let formatter = DateFormatter()
         formatter.calendar = Calendar(identifier: .gregorian)
         formatter.timeZone = TimeZone(secondsFromGMT: 0)
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy-MM-dd"
-        guard formatter.date(from: trimmed) != nil else {
-            throw BigQueryValidationError.invalidCreditGrant
-        }
-        return CreditGrantConfig(mode: .oneTime, amount: amount, startDate: trimmed)
+        return formatter.date(from: value) != nil
     }
 }
 
 public struct CreditBalance: Hashable, Codable, Sendable {
-    public let grantAmount: Double
+    public let grant: CreditGrantConfig
     public let creditsUsed: Double
-    public let remainingAmount: Double
-    public let currency: String
-    public let isMonthly: Bool
-    public let startDate: String?
 
-    public init(
-        grantAmount: Double,
-        creditsUsed: Double,
-        remainingAmount: Double,
-        currency: String = "USD",
-        isMonthly: Bool = false,
-        startDate: String? = nil
-    ) {
-        self.grantAmount = grantAmount
+    public init(grant: CreditGrantConfig, creditsUsed: Double) {
+        self.grant = grant
         self.creditsUsed = creditsUsed
-        self.remainingAmount = remainingAmount
-        self.currency = currency
-        self.isMonthly = isMonthly
-        self.startDate = startDate
+    }
+
+    public var remainingAmount: Double {
+        max(0.0, grant.amount - creditsUsed)
+    }
+
+    public var currency: String {
+        "USD"
     }
 }
 

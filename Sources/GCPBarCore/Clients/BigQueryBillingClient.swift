@@ -198,15 +198,13 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
         )
 
         async let oneTimeBalanceTask: CreditBalance? = {
-            guard let creditGrant,
-                  creditGrant.mode == .oneTime,
-                  let startDate = creditGrant.startDate else {
+            guard case .oneTime(let amount, let startDate) = creditGrant else {
                 return nil
             }
             return try await fetchOneTimeCreditBalanceWithFallback(
                 encodedProject: encodedProject,
                 tableReference: tableReference,
-                amount: creditGrant.amount,
+                amount: amount,
                 startDate: startDate,
                 accessToken: accessToken
             )
@@ -229,21 +227,14 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
         }
 
         let resolvedBalance: CreditBalance?
-        if let creditGrant, creditGrant.mode == .monthly {
+        switch creditGrant {
+        case .monthly(let amount):
             let promoSumUSD = creditItems
                 .filter { $0.type.uppercased() == "PROMOTION" }
                 .reduce(0.0) { $0 + $1.amountUSD }
-            let rawUsedUSD = promoSumUSD < 0 ? -promoSumUSD : max(0.0, -aggregate.creditsTotalUSD)
-            let remainingUSD = max(0.0, creditGrant.amount - rawUsedUSD)
-            resolvedBalance = CreditBalance(
-                grantAmount: creditGrant.amount,
-                creditsUsed: rawUsedUSD,
-                remainingAmount: remainingUSD,
-                currency: "USD",
-                isMonthly: true,
-                startDate: nil
-            )
-        } else {
+            let usedUSD = promoSumUSD < 0 ? -promoSumUSD : max(0.0, -aggregate.creditsTotalUSD)
+            resolvedBalance = CreditBalance(grant: .monthly(amount: amount), creditsUsed: usedUSD)
+        case .oneTime, .none:
             resolvedBalance = oneTimeBalance
         }
 
@@ -380,15 +371,9 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
         }
 
         let rawCredits = rows.first?.f.first?.v.flatMap(Double.init) ?? 0.0
-        let creditsUsed = max(0.0, -rawCredits)
-        let remaining = max(0.0, amount - creditsUsed)
         return CreditBalance(
-            grantAmount: amount,
-            creditsUsed: creditsUsed,
-            remainingAmount: remaining,
-            currency: "USD",
-            isMonthly: false,
-            startDate: startDate
+            grant: .oneTime(amount: amount, startDate: startDate),
+            creditsUsed: max(0.0, -rawCredits)
         )
     }
 

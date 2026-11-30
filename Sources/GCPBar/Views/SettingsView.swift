@@ -474,7 +474,7 @@ struct SettingsView: View {
                 parsedGrantStart = nil
             case .oneTime:
                 do {
-                    let validated = try CreditGrantConfig.oneTime(amount: amount, startDate: trimmedGrantStart)
+                    let validated = try CreditGrantConfig(mode: .oneTime, amount: amount, startDate: trimmedGrantStart)
                     parsedGrantAmount = validated.amount
                     parsedGrantStart = validated.startDate
                 } catch {

@@ -124,4 +124,13 @@ final class ProfileStoreTests: XCTestCase {
         store.saveGlobalSettings(global)
         XCTAssertEqual(store.loadGlobalSettings(), global)
     }
+    func testProfileSettingsCreditGrantFromSavedFields() {
+        XCTAssertEqual(
+            ProfileSettings(creditGrantMode: .oneTime, creditGrantAmount: 300, creditGrantStartDate: "2026-01-15").creditGrant,
+            .oneTime(amount: 300, startDate: "2026-01-15")
+        )
+        XCTAssertNil(ProfileSettings(creditGrantMode: .oneTime, creditGrantAmount: 300, creditGrantStartDate: nil).creditGrant)
+        XCTAssertNil(ProfileSettings(creditGrantMode: .monthly, creditGrantAmount: nil).creditGrant)
+        XCTAssertEqual(ProfileSettings(creditGrantMode: .monthly, creditGrantAmount: 10).creditGrant, .monthly(amount: 10))
+    }
 }

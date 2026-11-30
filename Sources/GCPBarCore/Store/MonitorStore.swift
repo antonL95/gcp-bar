@@ -547,22 +547,7 @@ public final class MonitorStore: ObservableObject {
             queryProjectID = profile.projectID
         }
 
-        let creditGrant: CreditGrantConfig?
-        if let amount = settings.creditGrantAmount, amount > 0 {
-            switch settings.creditGrantMode {
-            case .monthly:
-                creditGrant = try? CreditGrantConfig.monthly(amount: amount)
-            case .oneTime:
-                if let startDate = settings.creditGrantStartDate,
-                   !startDate.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    creditGrant = try? CreditGrantConfig.oneTime(amount: amount, startDate: startDate)
-                } else {
-                    creditGrant = nil
-                }
-            }
-        } else {
-            creditGrant = nil
-        }
+        let creditGrant = settings.creditGrant
 
         do {
             let snapshot = try await withTokenRetry(authMode: authMode) { token in
