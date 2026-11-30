@@ -150,7 +150,6 @@ final class ComputeEngineClientTests: XCTestCase {
         XCTAssertEqual(snapshot.runningVMs[0].machineType, "c3d-standard-4")
 
         XCTAssertEqual(snapshot.completedVMCount, 2)
-        XCTAssertEqual(snapshot.activeVMCount, 1)
         XCTAssertEqual(snapshot.completedMinutes, 11.0, accuracy: 0.001)
         XCTAssertEqual(snapshot.activeMinutes, 5.0, accuracy: 0.001)
         XCTAssertEqual(snapshot.totalMinutes, 16.0, accuracy: 0.001)
@@ -346,7 +345,6 @@ final class ComputeEngineClientTests: XCTestCase {
 
         XCTAssertEqual(snapshot.completedVMCount, 2)
         XCTAssertEqual(snapshot.completedMinutes, 30.0, accuracy: 0.001)
-        XCTAssertEqual(snapshot.activeVMCount, 1)
         let expectedBastionMinutes = now.timeIntervalSince(month.startDateUTC) / 60.0
         XCTAssertEqual(snapshot.activeMinutes, expectedBastionMinutes, accuracy: 0.001)
     }

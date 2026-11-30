@@ -92,7 +92,6 @@ public struct ComputeEngineClient: ComputeEngineFetching {
         var completedSeconds = 0.0
         var activeSeconds = 0.0
         var completedCount = 0
-        var activeCount = 0
         var openInstanceKeys: Set<String> = []
         let monthContainsNow = monthStart <= now && now < month.endDateUTC
         let runningKeys = Set(runningVMs.map { "\($0.zone)/\($0.name)" })
@@ -134,7 +133,6 @@ public struct ComputeEngineClient: ComputeEngineFetching {
                             completedCount += 1
                         } else {
                             activeSeconds += duration
-                            activeCount += 1
                         }
                     }
                 }
@@ -144,7 +142,6 @@ public struct ComputeEngineClient: ComputeEngineFetching {
                     let clampedStart = max(start, monthStart)
                     let duration = max(60.0, monthEnd.timeIntervalSince(clampedStart))
                     activeSeconds += duration
-                    activeCount += 1
                 }
             }
 
@@ -160,24 +157,18 @@ public struct ComputeEngineClient: ComputeEngineFetching {
                 let clampedStart = max(start, monthStart)
                 let duration = max(60.0, monthEnd.timeIntervalSince(clampedStart))
                 activeSeconds += duration
-                activeCount += 1
             }
         }
 
         let completedMinutes = completedSeconds / 60.0
         let activeMinutes = activeSeconds / 60.0
-        let totalMinutes = completedMinutes + activeMinutes
-        let estimatedCostUSD = (totalMinutes / 60.0) * hourlyRateUSD
 
         return ComputeSnapshot(
             month: month,
             runningVMs: runningVMs,
             completedVMCount: completedCount,
-            activeVMCount: activeCount,
             completedMinutes: completedMinutes,
             activeMinutes: activeMinutes,
-            totalMinutes: totalMinutes,
-            estimatedCostUSD: estimatedCostUSD,
             hourlyRateUSD: hourlyRateUSD,
             fetchedAt: now
         )

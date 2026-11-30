@@ -26,11 +26,8 @@ public struct ComputeSnapshot: Hashable, Codable, Sendable {
     public let month: YearMonth
     public let runningVMs: [RunningVM]
     public let completedVMCount: Int
-    public let activeVMCount: Int
     public let completedMinutes: Double
     public let activeMinutes: Double
-    public let totalMinutes: Double
-    public let estimatedCostUSD: Double
     public let hourlyRateUSD: Double
     public let fetchedAt: Date
 
@@ -38,23 +35,25 @@ public struct ComputeSnapshot: Hashable, Codable, Sendable {
         month: YearMonth,
         runningVMs: [RunningVM],
         completedVMCount: Int,
-        activeVMCount: Int,
         completedMinutes: Double,
         activeMinutes: Double,
-        totalMinutes: Double,
-        estimatedCostUSD: Double,
         hourlyRateUSD: Double,
         fetchedAt: Date
     ) {
         self.month = month
         self.runningVMs = runningVMs
         self.completedVMCount = completedVMCount
-        self.activeVMCount = activeVMCount
         self.completedMinutes = completedMinutes
         self.activeMinutes = activeMinutes
-        self.totalMinutes = totalMinutes
-        self.estimatedCostUSD = estimatedCostUSD
         self.hourlyRateUSD = hourlyRateUSD
         self.fetchedAt = fetchedAt
+    }
+
+    public var totalMinutes: Double {
+        completedMinutes + activeMinutes
+    }
+
+    public var estimatedCostUSD: Double {
+        totalMinutes / 60.0 * hourlyRateUSD
     }
 }

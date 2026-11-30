@@ -186,11 +186,8 @@ final class MonitorStoreTests: XCTestCase {
                     RunningVM(id: "2", name: "vm-2", zone: "europe-west4-a", machineType: "c3d-standard-4", startedAt: Date())
                 ],
                 completedVMCount: 1,
-                activeVMCount: 2,
                 completedMinutes: 10,
                 activeMinutes: 20,
-                totalMinutes: 30,
-                estimatedCostUSD: 0.14,
                 hourlyRateUSD: 0.059,
                 fetchedAt: Date()
             )
@@ -214,11 +211,8 @@ final class MonitorStoreTests: XCTestCase {
                 month: month,
                 runningVMs: [],
                 completedVMCount: 1,
-                activeVMCount: 0,
                 completedMinutes: 142,
                 activeMinutes: 0,
-                totalMinutes: 142,
-                estimatedCostUSD: 0.14,
                 hourlyRateUSD: 0.059,
                 fetchedAt: Date()
             )
@@ -263,11 +257,8 @@ final class MonitorStoreTests: XCTestCase {
                 month: month,
                 runningVMs: [],
                 completedVMCount: 0,
-                activeVMCount: 0,
                 completedMinutes: 0,
                 activeMinutes: 0,
-                totalMinutes: 0,
-                estimatedCostUSD: 0,
                 hourlyRateUSD: 0.059,
                 fetchedAt: Date()
             )
@@ -327,11 +318,8 @@ final class MonitorStoreTests: XCTestCase {
                 month: month,
                 runningVMs: [],
                 completedVMCount: 2,
-                activeVMCount: 0,
                 completedMinutes: 20,
                 activeMinutes: 0,
-                totalMinutes: 20,
-                estimatedCostUSD: 0.02,
                 hourlyRateUSD: 0.059,
                 fetchedAt: Date()
             )
@@ -433,11 +421,8 @@ final class MonitorStoreTests: XCTestCase {
                 month: month,
                 runningVMs: [],
                 completedVMCount: 3,
-                activeVMCount: 0,
                 completedMinutes: 30,
                 activeMinutes: 0,
-                totalMinutes: 30,
-                estimatedCostUSD: 0.03,
                 hourlyRateUSD: 0.059,
                 fetchedAt: Date()
             )
@@ -494,11 +479,8 @@ final class MonitorStoreTests: XCTestCase {
                 month: month,
                 runningVMs: [],
                 completedVMCount: 0,
-                activeVMCount: 0,
                 completedMinutes: 0,
                 activeMinutes: 0,
-                totalMinutes: 0,
-                estimatedCostUSD: 0,
                 hourlyRateUSD: 0.059,
                 fetchedAt: Date()
             )
@@ -528,11 +510,8 @@ final class MonitorStoreTests: XCTestCase {
                 month: month,
                 runningVMs: [],
                 completedVMCount: 0,
-                activeVMCount: 0,
                 completedMinutes: 0,
                 activeMinutes: 0,
-                totalMinutes: 0,
-                estimatedCostUSD: 0,
                 hourlyRateUSD: 0.059,
                 fetchedAt: Date()
             )
