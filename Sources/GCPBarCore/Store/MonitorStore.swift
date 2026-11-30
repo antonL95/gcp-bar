@@ -61,7 +61,7 @@ public final class MonitorStore: ObservableObject {
     private var updatePollingTask: Task<Void, Never>?
     private var profileGeneration: UInt64 = 0
     private var popoverGeneration: UInt64 = 0
-    private var discoveredTablesByProfileID: [String: BigQueryTableReference?] = [:]
+    private var discoveredTablesByProfileID: [String: BigQueryTableReference] = [:]
 
     public init(
         profileStore: ProfileStore = ProfileStore(),
@@ -162,8 +162,7 @@ public final class MonitorStore: ObservableObject {
 
     public func selectProfile(_ id: String) async {
         guard profiles.contains(where: { $0.id == id }) else { return }
-        profileGeneration &+= 1
-        popoverGeneration &+= 1
+        invalidateProfileContext(id)
         activeProfileID = id
         profileStore.saveActiveProfileID(id)
         currentMonthBilling = .idle
@@ -192,9 +191,7 @@ public final class MonitorStore: ObservableObject {
 
     public func updateActiveProfileSettings(_ settings: ProfileSettings) async {
         guard let profile = activeProfile else { return }
-        profileGeneration &+= 1
-        popoverGeneration &+= 1
-        discoveredTablesByProfileID.removeValue(forKey: profile.id)
+        invalidateProfileContext(profile.id)
         profileStore.saveSettings(settings, for: profile.id)
         objectWillChange.send()
         await refreshNow()
@@ -225,8 +222,7 @@ public final class MonitorStore: ObservableObject {
             await tokenProvider.invalidate(for: newMode)
             settings.authModeOverride = newMode
             profileStore.saveSettings(settings, for: attachToProfileID)
-            profileGeneration &+= 1
-            popoverGeneration &+= 1
+            invalidateProfileContext(attachToProfileID)
             objectWillChange.send()
             await refreshNow()
             return
@@ -245,9 +241,7 @@ public final class MonitorStore: ObservableObject {
             ),
             isDiscovered: false
         )
-        var manual = profileStore.loadManualProfiles()
-        manual.append(profile)
-        profileStore.saveManualProfiles(manual)
+        profileStore.appendManualProfile(profile)
         reloadProfiles()
         await selectProfile(profileID)
     }
@@ -262,24 +256,21 @@ public final class MonitorStore: ObservableObject {
         }
         settings.authModeOverride = nil
         profileStore.saveSettings(settings, for: profileID)
-        profileGeneration &+= 1
-        popoverGeneration &+= 1
+        invalidateProfileContext(profileID)
         objectWillChange.send()
         await refreshNow()
     }
 
     public func removeServiceAccountProfile(_ id: String) async {
-        var manual = profileStore.loadManualProfiles()
-        if let existing = manual.first(where: { $0.id == id }) {
+        if let existing = profileStore.loadManualProfiles().first(where: { $0.id == id }) {
             await tokenProvider.invalidate(for: existing.authMode)
             if case .serviceAccount(let keychainAccount, _) = existing.authMode {
                 try? keychain.delete(account: keychainAccount)
             }
         }
-        manual.removeAll { $0.id == id }
-        profileStore.saveManualProfiles(manual)
-        profileGeneration &+= 1
-        popoverGeneration &+= 1
+        profileStore.removeManualProfile(id: id)
+        profileStore.removeSettings(for: id)
+        invalidateProfileContext(id)
         currentMonthBilling = .idle
         currentMonthCompute = .idle
         popoverBilling = .idle
@@ -383,6 +374,12 @@ public final class MonitorStore: ObservableObject {
         if billingPollingTask != nil || computePollingTask != nil {
             startPolling()
         }
+    }
+
+    private func invalidateProfileContext(_ profileID: String) {
+        profileGeneration &+= 1
+        popoverGeneration &+= 1
+        discoveredTablesByProfileID.removeValue(forKey: profileID)
     }
 
     private func refreshCurrentMonth(includeBilling: Bool, includeCompute: Bool) async {
@@ -505,8 +502,10 @@ public final class MonitorStore: ObservableObject {
         previous: BillingSnapshot?
     ) async -> SectionState<BillingSnapshot> {
         let tableRef: BigQueryTableReference
+        let usesDiscoveredTable: Bool
         if let rawTable = settings.bigQueryTable?.trimmingCharacters(in: .whitespacesAndNewlines),
            !rawTable.isEmpty {
+            usesDiscoveredTable = false
             do {
                 tableRef = try BigQueryTableReference(rawValue: rawTable)
             } catch {
@@ -516,11 +515,9 @@ public final class MonitorStore: ObservableObject {
                 )
             }
         } else {
+            usesDiscoveredTable = true
             if let cached = discoveredTablesByProfileID[profile.id] {
-                guard let resolved = cached else {
-                    return .unconfigured
-                }
-                tableRef = resolved
+                tableRef = cached
             } else {
                 do {
                     let discovered = try await withTokenRetry(authMode: authMode) { token in
@@ -529,10 +526,10 @@ public final class MonitorStore: ObservableObject {
                             accessToken: token
                         )
                     }
-                    discoveredTablesByProfileID[profile.id] = discovered
                     guard let resolved = discovered else {
                         return .unconfigured
                     }
+                    discoveredTablesByProfileID[profile.id] = resolved
                     tableRef = resolved
                 } catch {
                     return mapErrorState(error, previous: previous)
@@ -577,6 +574,9 @@ public final class MonitorStore: ObservableObject {
             }
             return .loaded(snapshot)
         } catch {
+            if usesDiscoveredTable, case .notFound = error as? GCPAPIError {
+                discoveredTablesByProfileID.removeValue(forKey: profile.id)
+            }
             return mapErrorState(error, previous: previous)
         }
     }

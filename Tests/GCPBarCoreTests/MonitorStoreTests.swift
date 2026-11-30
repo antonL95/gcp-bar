@@ -25,6 +25,7 @@ private actor StubTokenProvider: AccessTokenProviding {
 private actor StubBillingClient: BigQueryBillingFetching {
     var handler: @Sendable (YearMonth) throws -> BillingSnapshot
     var discoveredTable: BigQueryTableReference?
+    private(set) var discoverCallCount = 0
 
     init(
         discoveredTable: BigQueryTableReference? = nil,
@@ -38,11 +39,16 @@ private actor StubBillingClient: BigQueryBillingFetching {
         handler = newHandler
     }
 
+    func setDiscoveredTable(_ table: BigQueryTableReference?) {
+        discoveredTable = table
+    }
+
     func discoverBillingExportTable(
         preferredProjectID: String,
         accessToken: String
     ) async throws -> BigQueryTableReference? {
-        discoveredTable
+        discoverCallCount += 1
+        return discoveredTable
     }
 
     func fetchMonthlyBilling(
@@ -481,4 +487,144 @@ final class MonitorStoreTests: XCTestCase {
             XCTFail("Expected auto-discovered BigQuery table to load billing snapshot")
         }
     }
+    private func makeEmptyComputeClient() -> StubComputeClient {
+        StubComputeClient { month in
+            ComputeSnapshot(
+                month: month,
+                runningVMs: [],
+                completedVMCount: 0,
+                activeVMCount: 0,
+                completedMinutes: 0,
+                activeMinutes: 0,
+                totalMinutes: 0,
+                estimatedCostUSD: 0,
+                hourlyRateUSD: 0.059,
+                fetchedAt: Date()
+            )
+        }
+    }
+
+    private func makeGCloudProfile() -> Profile {
+        Profile(
+            id: "gcloud:personal",
+            displayName: "personal",
+            projectID: "proj-1",
+            authMode: .gcloud(configurationName: "personal"),
+            isDiscovered: true
+        )
+    }
+
+    func testRetriesDiscoveryAfterNoTableFound() async throws {
+        let (defaults, suite) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let profile = makeGCloudProfile()
+        let billingClient = StubBillingClient(discoveredTable: nil) { month in
+            makeBillingSnapshot(month)
+        }
+        let store = MonitorStore(
+            profileStore: ProfileStore(userDefaults: defaults),
+            keychain: StubKeychain(),
+            tokenProvider: StubTokenProvider(),
+            billingClient: billingClient,
+            computeClient: makeEmptyComputeClient(),
+            discoveredProfilesProvider: { [profile] }
+        )
+
+        await store.refreshNow()
+        XCTAssertEqual(store.currentMonthBilling, .unconfigured)
+
+        await billingClient.setDiscoveredTable(try BigQueryTableReference(rawValue: "proj-1.billing.export_v1"))
+        await store.refreshNow()
+
+        guard case .loaded = store.currentMonthBilling else {
+            return XCTFail("Expected billing to load after the table appears, got \(store.currentMonthBilling)")
+        }
+        let discoverCalls = await billingClient.discoverCallCount
+        XCTAssertEqual(discoverCalls, 2)
+    }
+
+    func testDropsDiscoveredTableAfterNotFound() async throws {
+        let (defaults, suite) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let profile = makeGCloudProfile()
+        let calls = CallCounter()
+        let billingClient = StubBillingClient(
+            discoveredTable: try BigQueryTableReference(rawValue: "proj-1.billing.export_v1")
+        ) { month in
+            if calls.next() == 1 {
+                throw GCPAPIError.notFound("Not found: Table")
+            }
+            return makeBillingSnapshot(month)
+        }
+        let store = MonitorStore(
+            profileStore: ProfileStore(userDefaults: defaults),
+            keychain: StubKeychain(),
+            tokenProvider: StubTokenProvider(),
+            billingClient: billingClient,
+            computeClient: makeEmptyComputeClient(),
+            discoveredProfilesProvider: { [profile] }
+        )
+
+        await store.refreshNow()
+        await store.refreshNow()
+
+        guard case .loaded = store.currentMonthBilling else {
+            return XCTFail("Expected billing to load after rediscovery, got \(store.currentMonthBilling)")
+        }
+        let discoverCalls = await billingClient.discoverCallCount
+        XCTAssertEqual(discoverCalls, 2)
+    }
+
+    func testRemovingServiceAccountProfileClearsItsSettings() async throws {
+        let (defaults, suite) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let profileStore = ProfileStore(userDefaults: defaults)
+        let id = "sa:proj-1:abcd1234"
+        let profile = Profile(
+            id: id,
+            displayName: "proj-1",
+            projectID: "proj-1",
+            account: "reader@proj-1.iam.gserviceaccount.com",
+            authMode: .serviceAccount(keychainAccount: id, clientEmail: "reader@proj-1.iam.gserviceaccount.com"),
+            isDiscovered: false
+        )
+        profileStore.appendManualProfile(profile)
+        profileStore.saveSettings(ProfileSettings(vmNamePrefix: "ghr-"), for: id)
+        let store = MonitorStore(
+            profileStore: profileStore,
+            keychain: StubKeychain(),
+            tokenProvider: StubTokenProvider(),
+            billingClient: StubBillingClient { month in makeBillingSnapshot(month) },
+            computeClient: makeEmptyComputeClient(),
+            discoveredProfilesProvider: { [] }
+        )
+
+        await store.removeServiceAccountProfile(id)
+
+        XCTAssertTrue(profileStore.loadManualProfiles().isEmpty)
+        XCTAssertEqual(profileStore.settings(for: id), ProfileSettings())
+    }
+}
+
+private final class CallCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+
+    func next() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        count += 1
+        return count
+    }
+}
+
+private func makeBillingSnapshot(_ month: YearMonth, total: Double = 5.0) -> BillingSnapshot {
+    BillingSnapshot(
+        month: month,
+        currency: "USD",
+        totalNetCost: total,
+        projects: [],
+        services: [],
+        fetchedAt: Date()
+    )
 }
