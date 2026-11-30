@@ -24,29 +24,45 @@ public final class ProfileStore: @unchecked Sendable {
     }
 
     public func settings(for profileID: String) -> ProfileSettings {
-        loadAllProfileSettings()[profileID] ?? ProfileSettings()
+        guard let entry = loadRawProfileSettings()[profileID] else {
+            return ProfileSettings()
+        }
+        return Self.decode(ProfileSettings.self, fromJSONObject: entry) ?? ProfileSettings()
     }
 
     public func saveSettings(_ settings: ProfileSettings, for profileID: String) {
-        var all = loadAllProfileSettings()
-        all[profileID] = settings
-        if let data = try? JSONEncoder().encode(all) {
-            userDefaults.set(data, forKey: profileSettingsKey)
-        }
+        guard let encoded = Self.jsonObject(encoding: settings) else { return }
+        var raw = loadRawProfileSettings()
+        raw[profileID] = encoded
+        storeJSONObject(raw, forKey: profileSettingsKey)
+    }
+
+    public func removeSettings(for profileID: String) {
+        var raw = loadRawProfileSettings()
+        guard raw.removeValue(forKey: profileID) != nil else { return }
+        storeJSONObject(raw, forKey: profileSettingsKey)
     }
 
     public func loadManualProfiles() -> [Profile] {
-        guard let data = userDefaults.data(forKey: manualProfilesKey),
-              let profiles = try? JSONDecoder().decode([Profile].self, from: data) else {
-            return []
-        }
-        return profiles
+        loadRawManualProfiles().compactMap { Self.decode(Profile.self, fromJSONObject: $0) }
     }
 
     public func saveManualProfiles(_ profiles: [Profile]) {
         if let data = try? JSONEncoder().encode(profiles) {
             userDefaults.set(data, forKey: manualProfilesKey)
         }
+    }
+
+    public func appendManualProfile(_ profile: Profile) {
+        guard let encoded = Self.jsonObject(encoding: profile) else { return }
+        storeJSONObject(loadRawManualProfiles() + [encoded], forKey: manualProfilesKey)
+    }
+
+    public func removeManualProfile(id: String) {
+        let remaining = loadRawManualProfiles().filter { element in
+            Self.decode(Profile.self, fromJSONObject: element)?.id != id
+        }
+        storeJSONObject(remaining, forKey: manualProfilesKey)
     }
 
     public func loadGlobalSettings() -> GlobalSettings {
@@ -63,11 +79,38 @@ public final class ProfileStore: @unchecked Sendable {
         }
     }
 
-    private func loadAllProfileSettings() -> [String: ProfileSettings] {
+    private func loadRawProfileSettings() -> [String: Any] {
         guard let data = userDefaults.data(forKey: profileSettingsKey),
-              let decoded = try? JSONDecoder().decode([String: ProfileSettings].self, from: data) else {
+              let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return [:]
         }
-        return decoded
+        return raw
+    }
+
+    private func loadRawManualProfiles() -> [Any] {
+        guard let data = userDefaults.data(forKey: manualProfilesKey),
+              let raw = try? JSONSerialization.jsonObject(with: data) as? [Any] else {
+            return []
+        }
+        return raw
+    }
+
+    private func storeJSONObject(_ object: Any, forKey key: String) {
+        if let data = try? JSONSerialization.data(withJSONObject: object) {
+            userDefaults.set(data, forKey: key)
+        }
+    }
+
+    private static func jsonObject<T: Encodable>(encoding value: T) -> Any? {
+        guard let data = try? JSONEncoder().encode(value) else { return nil }
+        return try? JSONSerialization.jsonObject(with: data)
+    }
+
+    private static func decode<T: Decodable>(_ type: T.Type, fromJSONObject object: Any) -> T? {
+        guard JSONSerialization.isValidJSONObject(object),
+              let data = try? JSONSerialization.data(withJSONObject: object) else {
+            return nil
+        }
+        return try? JSONDecoder().decode(type, from: data)
     }
 }

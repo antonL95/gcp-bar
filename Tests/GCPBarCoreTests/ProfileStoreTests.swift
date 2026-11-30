@@ -2,9 +2,85 @@ import XCTest
 @testable import GCPBarCore
 
 final class ProfileStoreTests: XCTestCase {
+    private func makeDefaults() throws -> (UserDefaults, String) {
+        let suite = "com.gcpbar.tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        return (defaults, suite)
+    }
+
+    private func makeServiceAccountProfile(_ id: String) -> Profile {
+        Profile(
+            id: id,
+            displayName: id,
+            projectID: "proj",
+            account: "reader@proj.iam.gserviceaccount.com",
+            authMode: .serviceAccount(keychainAccount: id, clientEmail: "reader@proj.iam.gserviceaccount.com"),
+            isDiscovered: false
+        )
+    }
+
+    private func rawJSON(_ defaults: UserDefaults, key: String) throws -> Any {
+        try JSONSerialization.jsonObject(with: XCTUnwrap(defaults.data(forKey: key)))
+    }
+
+    func testSaveSettingsPreservesUndecodableEntries() throws {
+        let (defaults, suite) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(
+            Data(#"{"broken":{"vmNamePrefix":42},"ok":{"vmNamePrefix":"ghr-"}}"#.utf8),
+            forKey: "gcpbar.profileSettings"
+        )
+        let store = ProfileStore(userDefaults: defaults)
+
+        XCTAssertEqual(store.settings(for: "ok").vmNamePrefix, "ghr-")
+        XCTAssertEqual(store.settings(for: "broken"), ProfileSettings())
+
+        store.saveSettings(ProfileSettings(vmNamePrefix: "x"), for: "new")
+
+        let raw = try XCTUnwrap(rawJSON(defaults, key: "gcpbar.profileSettings") as? [String: Any])
+        XCTAssertEqual((raw["broken"] as? [String: Any])?["vmNamePrefix"] as? Int, 42)
+        XCTAssertEqual(store.settings(for: "ok").vmNamePrefix, "ghr-")
+        XCTAssertEqual(store.settings(for: "new").vmNamePrefix, "x")
+    }
+
+    func testRemoveSettingsDeletesOnlyThatEntry() throws {
+        let (defaults, suite) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = ProfileStore(userDefaults: defaults)
+        store.saveSettings(ProfileSettings(vmNamePrefix: "a-"), for: "a")
+        store.saveSettings(ProfileSettings(vmNamePrefix: "b-"), for: "b")
+
+        store.removeSettings(for: "a")
+
+        XCTAssertEqual(store.settings(for: "a"), ProfileSettings())
+        XCTAssertEqual(store.settings(for: "b").vmNamePrefix, "b-")
+    }
+
+    func testManualProfileAppendAndRemovePreserveUndecodableEntries() throws {
+        let (defaults, suite) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let p1 = makeServiceAccountProfile("sa:one")
+        let p2 = makeServiceAccountProfile("sa:two")
+        let p1JSON = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(p1)))
+        defaults.set(
+            try JSONSerialization.data(withJSONObject: [["garbage": true], p1JSON]),
+            forKey: "gcpbar.manualProfiles"
+        )
+        let store = ProfileStore(userDefaults: defaults)
+
+        store.appendManualProfile(p2)
+        XCTAssertEqual(store.loadManualProfiles(), [p1, p2])
+        XCTAssertEqual((try rawJSON(defaults, key: "gcpbar.manualProfiles") as? [Any])?.count, 3)
+
+        store.removeManualProfile(id: p1.id)
+        XCTAssertEqual(store.loadManualProfiles(), [p2])
+        let raw = try XCTUnwrap(rawJSON(defaults, key: "gcpbar.manualProfiles") as? [Any])
+        XCTAssertEqual(raw.count, 2)
+        XCTAssertEqual((raw.first as? [String: Any])?["garbage"] as? Bool, true)
+    }
+
     func testPersistsProfileSettingsManualProfilesAndGlobalSettings() throws {
-        let suiteName = "com.gcpbar.tests.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        let (defaults, suiteName) = try makeDefaults()
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let store = ProfileStore(userDefaults: defaults)
