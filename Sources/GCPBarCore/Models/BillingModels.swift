@@ -69,12 +69,12 @@ public struct CreditItem: Identifiable, Hashable, Codable, Sendable {
     public let amount: Double
     public let amountUSD: Double
 
-    public init(id: String, name: String, type: String, amount: Double, amountUSD: Double? = nil) {
+    public init(id: String, name: String, type: String, amount: Double, amountUSD: Double) {
         self.id = id
         self.name = name
         self.type = type
         self.amount = amount
-        self.amountUSD = amountUSD ?? amount
+        self.amountUSD = amountUSD
     }
 }
 
