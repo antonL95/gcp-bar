@@ -672,6 +672,47 @@ final class MonitorStoreTests: XCTestCase {
 
         XCTAssertEqual(store.currentMonthBilling, .failed(errorMessage: "Invalid GCP project ID", reauthCommand: nil))
     }
+    func testReturningToCurrentMonthShowsLatestCurrentData() async throws {
+        let (defaults, suite) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let currentMonth = YearMonth.current()
+        let previousMonth = currentMonth.previous()
+        let profile = makeGCloudProfile()
+        let profileStore = ProfileStore(userDefaults: defaults)
+        profileStore.saveSettings(ProfileSettings(bigQueryTable: "proj-1.billing.export_v1"), for: profile.id)
+        let billingClient = StubBillingClient { month in
+            makeBillingSnapshot(month, total: month == currentMonth ? 14.32 : 9.50)
+        }
+        let store = MonitorStore(
+            profileStore: profileStore,
+            keychain: StubKeychain(),
+            tokenProvider: StubTokenProvider(),
+            billingClient: billingClient,
+            computeClient: makeEmptyComputeClient(),
+            discoveredProfilesProvider: { [profile] }
+        )
+
+        await store.refreshNow()
+        await store.selectMonth(previousMonth)
+        await billingClient.setHandler { month in
+            makeBillingSnapshot(month, total: month == currentMonth ? 20.00 : 9.50)
+        }
+        await store.refreshNow()
+
+        guard case .loaded(let past) = store.popoverBilling else {
+            return XCTFail("Expected past month billing, got \(store.popoverBilling)")
+        }
+        XCTAssertEqual(past.month, previousMonth)
+        XCTAssertEqual(past.totalNetCost, 9.50, accuracy: 0.001)
+
+        await store.selectMonth(currentMonth)
+
+        guard case .loaded(let current) = store.popoverBilling else {
+            return XCTFail("Expected current month billing, got \(store.popoverBilling)")
+        }
+        XCTAssertEqual(current.totalNetCost, 20.00, accuracy: 0.001)
+        XCTAssertEqual(store.menuBarTitle, "$20.00")
+    }
 }
 
 private final class CallCounter: @unchecked Sendable {

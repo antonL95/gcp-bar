@@ -43,8 +43,8 @@ public final class MonitorStore: ObservableObject {
     @Published public var breakdownMode: BillingBreakdownMode = .byProject
     @Published public private(set) var currentMonthBilling: SectionState<BillingSnapshot> = .idle
     @Published public private(set) var currentMonthCompute: SectionState<ComputeSnapshot> = .idle
-    @Published public private(set) var popoverBilling: SectionState<BillingSnapshot> = .idle
-    @Published public private(set) var popoverCompute: SectionState<ComputeSnapshot> = .idle
+    @Published private var pastMonthBilling: SectionState<BillingSnapshot> = .idle
+    @Published private var pastMonthCompute: SectionState<ComputeSnapshot> = .idle
     @Published public private(set) var globalSettings: GlobalSettings
     @Published public private(set) var updateState: UpdateState = .idle
 
@@ -101,6 +101,14 @@ public final class MonitorStore: ObservableObject {
         reloadProfiles()
     }
 
+    public var popoverBilling: SectionState<BillingSnapshot> {
+        selectedMonth == YearMonth.current() ? currentMonthBilling : pastMonthBilling
+    }
+
+    public var popoverCompute: SectionState<ComputeSnapshot> {
+        selectedMonth == YearMonth.current() ? currentMonthCompute : pastMonthCompute
+    }
+
     public var activeProfile: Profile? {
         guard let activeProfileID else { return profiles.first }
         return profiles.first { $0.id == activeProfileID } ?? profiles.first
@@ -143,7 +151,7 @@ public final class MonitorStore: ObservableObject {
 
     public var isRefreshing: Bool {
         currentMonthBilling.isLoading || currentMonthCompute.isLoading ||
-            popoverBilling.isLoading || popoverCompute.isLoading
+            pastMonthBilling.isLoading || pastMonthCompute.isLoading
     }
 
     public func reloadProfiles() {
@@ -167,8 +175,8 @@ public final class MonitorStore: ObservableObject {
         profileStore.saveActiveProfileID(id)
         currentMonthBilling = .idle
         currentMonthCompute = .idle
-        popoverBilling = .idle
-        popoverCompute = .idle
+        pastMonthBilling = .idle
+        pastMonthCompute = .idle
         await refreshNow()
     }
 
@@ -177,16 +185,14 @@ public final class MonitorStore: ObservableObject {
         let current = YearMonth.current()
         selectedMonth = min(month, current)
         if selectedMonth == current {
-            popoverBilling = currentMonthBilling
-            popoverCompute = currentMonthCompute
             if case .idle = currentMonthCompute {
                 await refreshNow()
             }
             return
         }
-        popoverBilling = .idle
-        popoverCompute = .idle
-        await refreshPopoverMonthOnly()
+        pastMonthBilling = .idle
+        pastMonthCompute = .idle
+        await refreshPastMonth()
     }
 
     public func updateActiveProfileSettings(_ settings: ProfileSettings) async {
@@ -273,8 +279,8 @@ public final class MonitorStore: ObservableObject {
         invalidateProfileContext(id)
         currentMonthBilling = .idle
         currentMonthCompute = .idle
-        popoverBilling = .idle
-        popoverCompute = .idle
+        pastMonthBilling = .idle
+        pastMonthCompute = .idle
         reloadProfiles()
         await refreshNow()
     }
@@ -282,7 +288,7 @@ public final class MonitorStore: ObservableObject {
     public func refreshNow() async {
         await refreshCurrentMonth(includeBilling: true, includeCompute: true)
         if selectedMonth != YearMonth.current() {
-            await refreshPopoverMonthOnly()
+            await refreshPastMonth()
         }
     }
 
@@ -390,16 +396,13 @@ public final class MonitorStore: ObservableObject {
         let settings = profileStore.settings(for: profile.id)
         let authMode = effectiveAuthMode(for: profile)
         let current = YearMonth.current()
-        let syncPopover = (selectedMonth == current)
 
         if includeBilling {
             currentMonthBilling = .loading(previous: currentMonthBilling.value)
-            if syncPopover { popoverBilling = currentMonthBilling }
         }
 
         if includeCompute {
             currentMonthCompute = .loading(previous: currentMonthCompute.value)
-            if syncPopover { popoverCompute = currentMonthCompute }
         }
 
         async let billingResult: SectionState<BillingSnapshot>? = includeBilling
@@ -431,20 +434,14 @@ public final class MonitorStore: ObservableObject {
 
         if let nextBilling {
             currentMonthBilling = nextBilling
-            if selectedMonth == current {
-                popoverBilling = nextBilling
-            }
         }
 
         if let nextCompute {
             currentMonthCompute = nextCompute
-            if selectedMonth == current {
-                popoverCompute = nextCompute
-            }
         }
     }
 
-    private func refreshPopoverMonthOnly() async {
+    private func refreshPastMonth() async {
         guard let profile = activeProfile else { return }
         let pGen = profileGeneration
         let mGen = popoverGeneration
@@ -452,22 +449,22 @@ public final class MonitorStore: ObservableObject {
         let authMode = effectiveAuthMode(for: profile)
         let targetMonth = selectedMonth
 
-        popoverBilling = .loading(previous: popoverBilling.value)
-        popoverCompute = .loading(previous: popoverCompute.value)
+        pastMonthBilling = .loading(previous: pastMonthBilling.value)
+        pastMonthCompute = .loading(previous: pastMonthCompute.value)
 
         async let billingResult = fetchBillingState(
             profile: profile,
             settings: settings,
             authMode: authMode,
             month: targetMonth,
-            previous: popoverBilling.value
+            previous: pastMonthBilling.value
         )
         async let computeResult = fetchComputeState(
             profile: profile,
             settings: settings,
             authMode: authMode,
             month: targetMonth,
-            previous: popoverCompute.value
+            previous: pastMonthCompute.value
         )
 
         let nextBilling = await billingResult
@@ -478,8 +475,8 @@ public final class MonitorStore: ObservableObject {
               selectedMonth == targetMonth else {
             return
         }
-        popoverBilling = nextBilling
-        popoverCompute = nextCompute
+        pastMonthBilling = nextBilling
+        pastMonthCompute = nextCompute
     }
 
     private func withTokenRetry<T: Sendable>(
