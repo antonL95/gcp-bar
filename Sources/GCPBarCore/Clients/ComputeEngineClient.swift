@@ -43,8 +43,8 @@ public struct ComputeEngineClient: ComputeEngineFetching {
         let operations = try await operationsTask
 
         enum EventKind: Int {
-            case insert = 0
-            case delete = 1
+            case opens = 0
+            case closes = 1
         }
 
         struct InstanceEvent {
@@ -74,10 +74,10 @@ public struct ComputeEngineClient: ComputeEngineFetching {
 
             let kind: EventKind
             switch op.operationType {
-            case "insert":
-                kind = .insert
-            case "delete":
-                kind = .delete
+            case "insert", "start", "resume":
+                kind = .opens
+            case "delete", "stop", "suspend", "compute.instances.preempted", "compute.instances.guestTerminate":
+                kind = .closes
             default:
                 continue
             }
@@ -94,6 +94,12 @@ public struct ComputeEngineClient: ComputeEngineFetching {
         var completedCount = 0
         var activeCount = 0
         var openInstanceKeys: Set<String> = []
+        let monthContainsNow = monthStart <= now && now < month.endDateUTC
+        let runningKeys = Set(runningVMs.map { "\($0.zone)/\($0.name)" })
+        let runningNames = Set(runningVMs.map(\.name))
+        func isRunning(_ key: String) -> Bool {
+            key.hasPrefix("/") ? runningNames.contains(String(key.dropFirst())) : runningKeys.contains(key)
+        }
 
         if monthEnd > monthStart {
             for (key, rawEvents) in eventsByInstanceKey {
@@ -107,11 +113,11 @@ public struct ComputeEngineClient: ComputeEngineFetching {
                 var currentStart: Date?
                 for event in sorted {
                     switch event.kind {
-                    case .insert:
+                    case .opens:
                         if currentStart == nil {
                             currentStart = event.timestamp
                         }
-                    case .delete:
+                    case .closes:
                         guard let start = currentStart else {
                             continue
                         }
@@ -133,7 +139,7 @@ public struct ComputeEngineClient: ComputeEngineFetching {
                     }
                 }
 
-                if let start = currentStart, start < monthEnd {
+                if let start = currentStart, start < monthEnd, !monthContainsNow || isRunning(key) {
                     openInstanceKeys.insert(key)
                     let clampedStart = max(start, monthStart)
                     let duration = max(60.0, monthEnd.timeIntervalSince(clampedStart))
