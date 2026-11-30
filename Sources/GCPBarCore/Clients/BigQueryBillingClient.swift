@@ -3,6 +3,7 @@ import Foundation
 public enum BigQueryValidationError: Error, Equatable, Sendable {
     case invalidTableReference(String)
     case invalidCreditGrant
+    case unexpectedColumnCount(expected: Int, actual: Int)
 }
 
 public struct BigQueryTableReference: Equatable, Sendable {
@@ -197,33 +198,24 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
         )
 
         async let oneTimeBalanceTask: CreditBalance? = {
-            guard let creditGrant,
-                  creditGrant.mode == .oneTime,
-                  let startDate = creditGrant.startDate else {
+            guard case .oneTime(let amount, let startDate) = creditGrant else {
                 return nil
             }
             return try await fetchOneTimeCreditBalanceWithFallback(
                 encodedProject: encodedProject,
                 tableReference: tableReference,
-                amount: creditGrant.amount,
+                amount: amount,
                 startDate: startDate,
                 accessToken: accessToken
             )
         }()
 
-        let rows = try await monthlyRowsTask
+        let rows = try await monthlyRowsTask.map { try BillingCostRow(fields: $0.f.map(\.v)) }
         let oneTimeBalance = try await oneTimeBalanceTask
-
-        let (preliminary, creditsTotalUSD) = buildSnapshot(
-            from: rows,
-            month: month,
-            creditItems: [],
-            creditBalance: oneTimeBalance,
-            fetchedAt: Date()
-        )
+        let aggregate = BillingAggregate(rows: rows)
 
         let creditItems: [CreditItem]
-        if abs(preliminary.creditsTotal) > 0.0001 {
+        if abs(aggregate.creditsTotal) > 0.0001 {
             creditItems = (try? await fetchMonthlyCreditItemsWithFallback(
                 encodedProject: encodedProject,
                 tableReference: tableReference,
@@ -235,36 +227,44 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
         }
 
         let resolvedBalance: CreditBalance?
-        if let creditGrant, creditGrant.mode == .monthly {
+        switch creditGrant {
+        case .monthly(let amount):
             let promoSumUSD = creditItems
                 .filter { $0.type.uppercased() == "PROMOTION" }
                 .reduce(0.0) { $0 + $1.amountUSD }
-            let rawUsedUSD = promoSumUSD < 0 ? -promoSumUSD : max(0.0, -creditsTotalUSD)
-            let remainingUSD = max(0.0, creditGrant.amount - rawUsedUSD)
-            resolvedBalance = CreditBalance(
-                grantAmount: creditGrant.amount,
-                creditsUsed: rawUsedUSD,
-                remainingAmount: remainingUSD,
-                currency: "USD",
-                isMonthly: true,
-                startDate: nil
-            )
-        } else {
+            let usedUSD = promoSumUSD < 0 ? -promoSumUSD : max(0.0, -aggregate.creditsTotalUSD)
+            resolvedBalance = CreditBalance(grant: .monthly(amount: amount), creditsUsed: usedUSD)
+        case .oneTime, .none:
             resolvedBalance = oneTimeBalance
         }
 
         return BillingSnapshot(
-            month: preliminary.month,
-            currency: preliminary.currency,
-            grossCost: preliminary.grossCost,
-            creditsTotal: preliminary.creditsTotal,
-            totalNetCost: preliminary.totalNetCost,
+            month: month,
+            currency: aggregate.currency,
+            grossCost: aggregate.grossCost,
+            creditsTotal: aggregate.creditsTotal,
+            totalNetCost: aggregate.totalNetCost,
             creditItems: creditItems,
             creditBalance: resolvedBalance,
-            projects: preliminary.projects,
-            services: preliminary.services,
-            fetchedAt: preliminary.fetchedAt
+            projects: aggregate.projects,
+            services: aggregate.services,
+            fetchedAt: Date()
         )
+    }
+
+    static func isPartitionFilterRejected(_ error: Error) -> Bool {
+        guard case .httpStatus(400, let message) = error as? GCPAPIError else {
+            return false
+        }
+        return message.contains("_PARTITIONTIME")
+    }
+
+    private func withPartitionFallback<T>(_ run: (Bool) async throws -> T) async throws -> T {
+        do {
+            return try await run(true)
+        } catch where Self.isPartitionFilterRejected(error) {
+            return try await run(false)
+        }
     }
 
     private func fetchMonthlyCreditItemsWithFallback(
@@ -273,40 +273,18 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
         month: YearMonth,
         accessToken: String
     ) async throws -> [CreditItem] {
-        let rows: [BigQueryQueryResponse.Row]
-        do {
-            rows = try await executeMonthlyCreditsQuery(
+        let rows = try await withPartitionFallback { usePartitionFilter in
+            try await executeMonthlyCreditsQuery(
                 encodedProject: encodedProject,
                 tableReference: tableReference,
                 month: month,
-                usePartitionFilter: true,
+                usePartitionFilter: usePartitionFilter,
                 accessToken: accessToken
             )
-        } catch let error as GCPAPIError {
-            if case .httpStatus(400, let message) = error,
-               message.contains("_PARTITIONTIME") {
-                rows = try await executeMonthlyCreditsQuery(
-                    encodedProject: encodedProject,
-                    tableReference: tableReference,
-                    month: month,
-                    usePartitionFilter: false,
-                    accessToken: accessToken
-                )
-            } else {
-                throw error
-            }
         }
-
-        return rows.compactMap { row -> CreditItem? in
-            guard row.f.count >= 3 else { return nil }
-            let name = row.f[0].v.flatMap { $0.isEmpty ? nil : $0 } ?? "Credit"
-            let type = row.f[1].v.flatMap { $0.isEmpty ? nil : $0 } ?? "OTHER"
-            let amount = row.f[2].v.flatMap(Double.init) ?? 0.0
-            let amountUSD = row.f.count >= 4 ? (row.f[3].v.flatMap(Double.init) ?? amount) : amount
-            guard abs(amount) > 0.0001 else { return nil }
-            return CreditItem(id: "\(type):\(name)", name: name, type: type, amount: amount, amountUSD: amountUSD)
-        }
-        .sorted { $0.amount < $1.amount }
+        return try rows
+            .compactMap { try CreditItem.creditItem(fields: $0.f.map(\.v)) }
+            .sorted { $0.amount < $1.amount }
     }
 
     private func executeMonthlyCreditsQuery(
@@ -364,26 +342,14 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
         month: YearMonth,
         accessToken: String
     ) async throws -> [BigQueryQueryResponse.Row] {
-        do {
-            return try await executeMonthlyQuery(
+        try await withPartitionFallback { usePartitionFilter in
+            try await executeMonthlyQuery(
                 encodedProject: encodedProject,
                 tableReference: tableReference,
                 month: month,
-                usePartitionFilter: true,
+                usePartitionFilter: usePartitionFilter,
                 accessToken: accessToken
             )
-        } catch let error as GCPAPIError {
-            if case .httpStatus(400, let message) = error,
-               message.contains("_PARTITIONTIME") {
-                return try await executeMonthlyQuery(
-                    encodedProject: encodedProject,
-                    tableReference: tableReference,
-                    month: month,
-                    usePartitionFilter: false,
-                    accessToken: accessToken
-                )
-            }
-            throw error
         }
     }
 
@@ -394,40 +360,20 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
         startDate: String,
         accessToken: String
     ) async throws -> CreditBalance {
-        let rows: [BigQueryQueryResponse.Row]
-        do {
-            rows = try await executeCreditGrantQuery(
+        let rows = try await withPartitionFallback { usePartitionFilter in
+            try await executeCreditGrantQuery(
                 encodedProject: encodedProject,
                 tableReference: tableReference,
                 startDate: startDate,
-                usePartitionFilter: true,
+                usePartitionFilter: usePartitionFilter,
                 accessToken: accessToken
             )
-        } catch let error as GCPAPIError {
-            if case .httpStatus(400, let message) = error,
-               message.contains("_PARTITIONTIME") {
-                rows = try await executeCreditGrantQuery(
-                    encodedProject: encodedProject,
-                    tableReference: tableReference,
-                    startDate: startDate,
-                    usePartitionFilter: false,
-                    accessToken: accessToken
-                )
-            } else {
-                throw error
-            }
         }
 
         let rawCredits = rows.first?.f.first?.v.flatMap(Double.init) ?? 0.0
-        let creditsUsed = max(0.0, -rawCredits)
-        let remaining = max(0.0, amount - creditsUsed)
         return CreditBalance(
-            grantAmount: amount,
-            creditsUsed: creditsUsed,
-            remainingAmount: remaining,
-            currency: "USD",
-            isMonthly: false,
-            startDate: startDate
+            grant: .oneTime(amount: amount, startDate: startDate),
+            creditsUsed: max(0.0, -rawCredits)
         )
     }
 
@@ -528,7 +474,7 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
         accessToken: String
     ) async throws -> [BigQueryQueryResponse.Row] {
         guard let url = URL(string: "https://bigquery.googleapis.com/bigquery/v2/projects/\(encodedProject)/queries") else {
-            throw GCPAPIError.httpStatus(0, "Invalid BigQuery project ID")
+            throw GCPAPIError.invalidRequest("Invalid BigQuery project ID")
         }
 
         let payload: [String: Any] = [
@@ -600,7 +546,7 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
         guard var components = URLComponents(
             string: "https://bigquery.googleapis.com/bigquery/v2/projects/\(encodedProject)/queries/\(encodedJobID)"
         ) else {
-            throw GCPAPIError.httpStatus(0, "Invalid BigQuery job URL")
+            throw GCPAPIError.invalidRequest("Invalid BigQuery job URL")
         }
 
         var queryItems: [URLQueryItem] = [URLQueryItem(name: "timeoutMs", value: "30000")]
@@ -613,7 +559,7 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
         components.queryItems = queryItems
 
         guard let url = components.url else {
-            throw GCPAPIError.httpStatus(0, "Invalid BigQuery job URL")
+            throw GCPAPIError.invalidRequest("Invalid BigQuery job URL")
         }
 
         var request = URLRequest(url: url)
@@ -639,193 +585,13 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
         guard !trimmed.isEmpty,
               !trimmed.contains(".."),
               trimmed.range(of: pattern, options: .regularExpression) != nil else {
-            throw GCPAPIError.httpStatus(0, "Invalid GCP project ID")
+            throw GCPAPIError.invalidRequest("Invalid GCP project ID")
         }
         let allowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))
         guard let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: allowed) else {
-            throw GCPAPIError.httpStatus(0, "Invalid GCP project ID")
+            throw GCPAPIError.invalidRequest("Invalid GCP project ID")
         }
         return encoded
-    }
-
-    private func buildSnapshot(
-        from rows: [BigQueryQueryResponse.Row],
-        month: YearMonth,
-        creditItems: [CreditItem],
-        creditBalance: CreditBalance?,
-        fetchedAt: Date
-    ) -> (BillingSnapshot, Double) {
-        var currency = "USD"
-        var grossCost = 0.0
-        var creditsTotal = 0.0
-        var creditsTotalUSD = 0.0
-        var totalNetCost = 0.0
-
-        struct ServiceAccumulator {
-            var serviceName: String
-            var grossCost: Double
-            var netCost: Double
-            var usageByUnit: [String: (amount: Double, cost: Double)]
-        }
-
-        struct ProjectAccumulator {
-            let projectID: String?
-            var projectName: String
-            var grossCost: Double
-            var netCost: Double
-            var services: [String: ServiceAccumulator]
-        }
-
-        var projectMap: [String: ProjectAccumulator] = [:]
-        var serviceMap: [String: ServiceAccumulator] = [:]
-
-        for row in rows {
-            guard row.f.count >= 9 else { continue }
-            let projectID = row.f[0].v
-            let rawProjectName = row.f[1].v
-            let serviceName = row.f[2].v ?? "Other"
-            if let rowCurrency = row.f[3].v, !rowCurrency.isEmpty {
-                currency = rowCurrency
-            }
-            let rowGross = row.f[4].v.flatMap(Double.init) ?? 0.0
-            let rowCredits = row.f[5].v.flatMap(Double.init) ?? 0.0
-            let netCost = row.f[6].v.flatMap(Double.init) ?? (rowGross + rowCredits)
-            let usageAmount = row.f[7].v.flatMap(Double.init) ?? 0.0
-            let usageUnit = row.f[8].v
-            let rowCreditsUSD = row.f.count >= 10 ? (row.f[9].v.flatMap(Double.init) ?? rowCredits) : rowCredits
-
-            grossCost += rowGross
-            creditsTotal += rowCredits
-            creditsTotalUSD += rowCreditsUSD
-            totalNetCost += netCost
-
-            let projectKey = projectID ?? "__account_credits__"
-            let displayProjectName: String
-            if let projectID {
-                displayProjectName = (rawProjectName?.isEmpty == false ? rawProjectName! : projectID)
-            } else {
-                displayProjectName = "Account Credits & Adjustments"
-            }
-
-            var projectEntry = projectMap[projectKey] ?? ProjectAccumulator(
-                projectID: projectID,
-                projectName: displayProjectName,
-                grossCost: 0.0,
-                netCost: 0.0,
-                services: [:]
-            )
-            projectEntry.grossCost += rowGross
-            projectEntry.netCost += netCost
-
-            var projectService = projectEntry.services[serviceName] ?? ServiceAccumulator(
-                serviceName: serviceName,
-                grossCost: 0.0,
-                netCost: 0.0,
-                usageByUnit: [:]
-            )
-            projectService.grossCost += rowGross
-            projectService.netCost += netCost
-            if let usageUnit, !usageUnit.isEmpty, usageAmount > 0 {
-                let existing = projectService.usageByUnit[usageUnit] ?? (0.0, 0.0)
-                projectService.usageByUnit[usageUnit] = (existing.amount + usageAmount, existing.cost + max(abs(netCost), abs(rowGross)))
-            }
-            projectEntry.services[serviceName] = projectService
-            projectMap[projectKey] = projectEntry
-
-            var globalService = serviceMap[serviceName] ?? ServiceAccumulator(
-                serviceName: serviceName,
-                grossCost: 0.0,
-                netCost: 0.0,
-                usageByUnit: [:]
-            )
-            globalService.grossCost += rowGross
-            globalService.netCost += netCost
-            if let usageUnit, !usageUnit.isEmpty, usageAmount > 0 {
-                let existing = globalService.usageByUnit[usageUnit] ?? (0.0, 0.0)
-                globalService.usageByUnit[usageUnit] = (existing.amount + usageAmount, existing.cost + max(abs(netCost), abs(rowGross)))
-            }
-            serviceMap[serviceName] = globalService
-        }
-
-        func primaryUsage(from usageByUnit: [String: (amount: Double, cost: Double)]) -> UsageQuantity? {
-            guard let top = usageByUnit.max(by: { $0.value.cost < $1.value.cost }),
-                  top.value.amount > 0 else {
-                return nil
-            }
-            return UsageQuantity(amount: top.value.amount, unit: top.key)
-        }
-
-        let projects: [ProjectSpend] = projectMap
-            .compactMap { key, entry -> ProjectSpend? in
-                if entry.projectID == nil && abs(entry.netCost) < 0.0001 && abs(entry.grossCost) < 0.0001 {
-                    return nil
-                }
-                let childServices = entry.services.values
-                    .map { svc in
-                        ServiceSpend(
-                            id: "\(key):\(svc.serviceName)",
-                            serviceName: svc.serviceName,
-                            grossCost: svc.grossCost,
-                            netCost: svc.netCost,
-                            usage: primaryUsage(from: svc.usageByUnit)
-                        )
-                    }
-                    .sorted {
-                        if abs($0.netCost - $1.netCost) > 0.0001 {
-                            return $0.netCost > $1.netCost
-                        }
-                        return $0.grossCost > $1.grossCost
-                    }
-
-                return ProjectSpend(
-                    id: key,
-                    projectID: entry.projectID,
-                    projectName: entry.projectName,
-                    grossCost: entry.grossCost,
-                    netCost: entry.netCost,
-                    services: childServices
-                )
-            }
-            .sorted { lhs, rhs in
-                if (lhs.projectID == nil) != (rhs.projectID == nil) {
-                    return lhs.projectID != nil
-                }
-                if abs(lhs.netCost - rhs.netCost) > 0.0001 {
-                    return lhs.netCost > rhs.netCost
-                }
-                return lhs.grossCost > rhs.grossCost
-            }
-
-        let services: [ServiceSpend] = serviceMap.values
-            .map { svc in
-                ServiceSpend(
-                    id: svc.serviceName,
-                    serviceName: svc.serviceName,
-                    grossCost: svc.grossCost,
-                    netCost: svc.netCost,
-                    usage: primaryUsage(from: svc.usageByUnit)
-                )
-            }
-            .sorted {
-                if abs($0.netCost - $1.netCost) > 0.0001 {
-                    return $0.netCost > $1.netCost
-                }
-                return $0.grossCost > $1.grossCost
-            }
-
-        let snapshot = BillingSnapshot(
-            month: month,
-            currency: currency,
-            grossCost: grossCost,
-            creditsTotal: creditsTotal,
-            totalNetCost: totalNetCost,
-            creditItems: creditItems,
-            creditBalance: creditBalance,
-            projects: projects,
-            services: services,
-            fetchedAt: fetchedAt
-        )
-        return (snapshot, creditsTotalUSD)
     }
 
     private struct BigQueryQueryResponse: Decodable {

@@ -39,12 +39,12 @@ public enum SectionState<Value: Equatable & Sendable>: Equatable, Sendable {
 public final class MonitorStore: ObservableObject {
     @Published public private(set) var profiles: [Profile] = []
     @Published public private(set) var activeProfileID: String?
-    @Published public private(set) var selectedMonth: YearMonth
+    @Published private var selectedPastMonth: YearMonth?
     @Published public var breakdownMode: BillingBreakdownMode = .byProject
     @Published public private(set) var currentMonthBilling: SectionState<BillingSnapshot> = .idle
     @Published public private(set) var currentMonthCompute: SectionState<ComputeSnapshot> = .idle
-    @Published public private(set) var popoverBilling: SectionState<BillingSnapshot> = .idle
-    @Published public private(set) var popoverCompute: SectionState<ComputeSnapshot> = .idle
+    @Published private var pastMonthBilling: SectionState<BillingSnapshot> = .idle
+    @Published private var pastMonthCompute: SectionState<ComputeSnapshot> = .idle
     @Published public private(set) var globalSettings: GlobalSettings
     @Published public private(set) var updateState: UpdateState = .idle
 
@@ -56,12 +56,13 @@ public final class MonitorStore: ObservableObject {
     private let updater: AppUpdating
     private let currentVersionProvider: @Sendable () -> String
     private let discoveredProfilesProvider: @Sendable () -> [Profile]
+    private let currentMonthProvider: @Sendable () -> YearMonth
     private var billingPollingTask: Task<Void, Never>?
     private var computePollingTask: Task<Void, Never>?
     private var updatePollingTask: Task<Void, Never>?
     private var profileGeneration: UInt64 = 0
     private var popoverGeneration: UInt64 = 0
-    private var discoveredTablesByProfileID: [String: BigQueryTableReference?] = [:]
+    private var discoveredTablesByProfileID: [String: BigQueryTableReference] = [:]
 
     public init(
         profileStore: ProfileStore = ProfileStore(),
@@ -71,7 +72,8 @@ public final class MonitorStore: ObservableObject {
         computeClient: ComputeEngineFetching = ComputeEngineClient(),
         updater: AppUpdating = AppUpdater(),
         currentVersionProvider: @escaping @Sendable () -> String = { AppUpdater.currentAppVersion() },
-        discoveredProfilesProvider: @escaping @Sendable () -> [Profile] = { GCloudConfigDiscovery.discoverProfiles() }
+        discoveredProfilesProvider: @escaping @Sendable () -> [Profile] = { GCloudConfigDiscovery.discoverProfiles() },
+        currentMonthProvider: @escaping @Sendable () -> YearMonth = { YearMonth.current() }
     ) {
         self.profileStore = profileStore
         self.keychain = keychain
@@ -97,8 +99,20 @@ public final class MonitorStore: ObservableObject {
         self.billingClient = billingClient
         self.computeClient = computeClient
         self.discoveredProfilesProvider = discoveredProfilesProvider
-        self.selectedMonth = YearMonth.current()
+        self.currentMonthProvider = currentMonthProvider
         reloadProfiles()
+    }
+
+    public var selectedMonth: YearMonth {
+        selectedPastMonth ?? currentMonthProvider()
+    }
+
+    public var popoverBilling: SectionState<BillingSnapshot> {
+        selectedPastMonth == nil ? currentMonthBilling : pastMonthBilling
+    }
+
+    public var popoverCompute: SectionState<ComputeSnapshot> {
+        selectedPastMonth == nil ? currentMonthCompute : pastMonthCompute
     }
 
     public var activeProfile: Profile? {
@@ -143,7 +157,7 @@ public final class MonitorStore: ObservableObject {
 
     public var isRefreshing: Bool {
         currentMonthBilling.isLoading || currentMonthCompute.isLoading ||
-            popoverBilling.isLoading || popoverCompute.isLoading
+            pastMonthBilling.isLoading || pastMonthCompute.isLoading
     }
 
     public func reloadProfiles() {
@@ -162,39 +176,34 @@ public final class MonitorStore: ObservableObject {
 
     public func selectProfile(_ id: String) async {
         guard profiles.contains(where: { $0.id == id }) else { return }
-        profileGeneration &+= 1
-        popoverGeneration &+= 1
+        invalidateProfileContext(id)
         activeProfileID = id
         profileStore.saveActiveProfileID(id)
         currentMonthBilling = .idle
         currentMonthCompute = .idle
-        popoverBilling = .idle
-        popoverCompute = .idle
+        pastMonthBilling = .idle
+        pastMonthCompute = .idle
         await refreshNow()
     }
 
     public func selectMonth(_ month: YearMonth) async {
         popoverGeneration &+= 1
-        let current = YearMonth.current()
-        selectedMonth = min(month, current)
-        if selectedMonth == current {
-            popoverBilling = currentMonthBilling
-            popoverCompute = currentMonthCompute
+        guard month < currentMonthProvider() else {
+            selectedPastMonth = nil
             if case .idle = currentMonthCompute {
                 await refreshNow()
             }
             return
         }
-        popoverBilling = .idle
-        popoverCompute = .idle
-        await refreshPopoverMonthOnly()
+        selectedPastMonth = month
+        pastMonthBilling = .idle
+        pastMonthCompute = .idle
+        await refreshPastMonth()
     }
 
     public func updateActiveProfileSettings(_ settings: ProfileSettings) async {
         guard let profile = activeProfile else { return }
-        profileGeneration &+= 1
-        popoverGeneration &+= 1
-        discoveredTablesByProfileID.removeValue(forKey: profile.id)
+        invalidateProfileContext(profile.id)
         profileStore.saveSettings(settings, for: profile.id)
         objectWillChange.send()
         await refreshNow()
@@ -225,8 +234,7 @@ public final class MonitorStore: ObservableObject {
             await tokenProvider.invalidate(for: newMode)
             settings.authModeOverride = newMode
             profileStore.saveSettings(settings, for: attachToProfileID)
-            profileGeneration &+= 1
-            popoverGeneration &+= 1
+            invalidateProfileContext(attachToProfileID)
             objectWillChange.send()
             await refreshNow()
             return
@@ -245,9 +253,7 @@ public final class MonitorStore: ObservableObject {
             ),
             isDiscovered: false
         )
-        var manual = profileStore.loadManualProfiles()
-        manual.append(profile)
-        profileStore.saveManualProfiles(manual)
+        profileStore.appendManualProfile(profile)
         reloadProfiles()
         await selectProfile(profileID)
     }
@@ -262,36 +268,33 @@ public final class MonitorStore: ObservableObject {
         }
         settings.authModeOverride = nil
         profileStore.saveSettings(settings, for: profileID)
-        profileGeneration &+= 1
-        popoverGeneration &+= 1
+        invalidateProfileContext(profileID)
         objectWillChange.send()
         await refreshNow()
     }
 
     public func removeServiceAccountProfile(_ id: String) async {
-        var manual = profileStore.loadManualProfiles()
-        if let existing = manual.first(where: { $0.id == id }) {
+        if let existing = profileStore.loadManualProfiles().first(where: { $0.id == id }) {
             await tokenProvider.invalidate(for: existing.authMode)
             if case .serviceAccount(let keychainAccount, _) = existing.authMode {
                 try? keychain.delete(account: keychainAccount)
             }
         }
-        manual.removeAll { $0.id == id }
-        profileStore.saveManualProfiles(manual)
-        profileGeneration &+= 1
-        popoverGeneration &+= 1
+        profileStore.removeManualProfile(id: id)
+        profileStore.removeSettings(for: id)
+        invalidateProfileContext(id)
         currentMonthBilling = .idle
         currentMonthCompute = .idle
-        popoverBilling = .idle
-        popoverCompute = .idle
+        pastMonthBilling = .idle
+        pastMonthCompute = .idle
         reloadProfiles()
         await refreshNow()
     }
 
     public func refreshNow() async {
         await refreshCurrentMonth(includeBilling: true, includeCompute: true)
-        if selectedMonth != YearMonth.current() {
-            await refreshPopoverMonthOnly()
+        if selectedPastMonth != nil {
+            await refreshPastMonth()
         }
     }
 
@@ -300,12 +303,19 @@ public final class MonitorStore: ObservableObject {
     }
 
     public func checkForUpdates(manual: Bool = false) async {
+        if case .installing = updateState {
+            return
+        }
         if manual {
             updateState = .checking
         }
         let version = currentVersionProvider()
         do {
-            if let release = try await updater.checkForUpdates(currentVersion: version) {
+            let release = try await updater.checkForUpdates(currentVersion: version)
+            if case .installing = updateState {
+                return
+            }
+            if let release {
                 updateState = .available(release)
                 if !manual && globalSettings.automaticallyInstallUpdates {
                     await installAvailableUpdate()
@@ -314,6 +324,9 @@ public final class MonitorStore: ObservableObject {
                 updateState = .upToDate(currentVersion: version)
             }
         } catch {
+            if case .installing = updateState {
+                return
+            }
             if manual {
                 updateState = .failed(error.localizedDescription)
             }
@@ -325,9 +338,8 @@ public final class MonitorStore: ObservableObject {
             return
         }
         let appURL = Bundle.main.bundleURL
-        updateState = .downloading(release)
+        updateState = .installing(release)
         do {
-            updateState = .installing(release)
             try await updater.downloadAndInstall(release: release, targetAppURL: appURL)
             exit(0)
         } catch {
@@ -385,22 +397,25 @@ public final class MonitorStore: ObservableObject {
         }
     }
 
+    private func invalidateProfileContext(_ profileID: String) {
+        profileGeneration &+= 1
+        popoverGeneration &+= 1
+        discoveredTablesByProfileID.removeValue(forKey: profileID)
+    }
+
     private func refreshCurrentMonth(includeBilling: Bool, includeCompute: Bool) async {
         guard let profile = activeProfile else { return }
         let generation = profileGeneration
         let settings = profileStore.settings(for: profile.id)
         let authMode = effectiveAuthMode(for: profile)
-        let current = YearMonth.current()
-        let syncPopover = (selectedMonth == current)
+        let current = currentMonthProvider()
 
         if includeBilling {
             currentMonthBilling = .loading(previous: currentMonthBilling.value)
-            if syncPopover { popoverBilling = currentMonthBilling }
         }
 
         if includeCompute {
             currentMonthCompute = .loading(previous: currentMonthCompute.value)
-            if syncPopover { popoverCompute = currentMonthCompute }
         }
 
         async let billingResult: SectionState<BillingSnapshot>? = includeBilling
@@ -432,43 +447,37 @@ public final class MonitorStore: ObservableObject {
 
         if let nextBilling {
             currentMonthBilling = nextBilling
-            if selectedMonth == current {
-                popoverBilling = nextBilling
-            }
         }
 
         if let nextCompute {
             currentMonthCompute = nextCompute
-            if selectedMonth == current {
-                popoverCompute = nextCompute
-            }
         }
     }
 
-    private func refreshPopoverMonthOnly() async {
+    private func refreshPastMonth() async {
         guard let profile = activeProfile else { return }
         let pGen = profileGeneration
         let mGen = popoverGeneration
         let settings = profileStore.settings(for: profile.id)
         let authMode = effectiveAuthMode(for: profile)
-        let targetMonth = selectedMonth
+        guard let targetMonth = selectedPastMonth else { return }
 
-        popoverBilling = .loading(previous: popoverBilling.value)
-        popoverCompute = .loading(previous: popoverCompute.value)
+        pastMonthBilling = .loading(previous: pastMonthBilling.value)
+        pastMonthCompute = .loading(previous: pastMonthCompute.value)
 
         async let billingResult = fetchBillingState(
             profile: profile,
             settings: settings,
             authMode: authMode,
             month: targetMonth,
-            previous: popoverBilling.value
+            previous: pastMonthBilling.value
         )
         async let computeResult = fetchComputeState(
             profile: profile,
             settings: settings,
             authMode: authMode,
             month: targetMonth,
-            previous: popoverCompute.value
+            previous: pastMonthCompute.value
         )
 
         let nextBilling = await billingResult
@@ -476,11 +485,11 @@ public final class MonitorStore: ObservableObject {
         guard profileGeneration == pGen,
               popoverGeneration == mGen,
               activeProfile?.id == profile.id,
-              selectedMonth == targetMonth else {
+              selectedPastMonth == targetMonth else {
             return
         }
-        popoverBilling = nextBilling
-        popoverCompute = nextCompute
+        pastMonthBilling = nextBilling
+        pastMonthCompute = nextCompute
     }
 
     private func withTokenRetry<T: Sendable>(
@@ -505,8 +514,10 @@ public final class MonitorStore: ObservableObject {
         previous: BillingSnapshot?
     ) async -> SectionState<BillingSnapshot> {
         let tableRef: BigQueryTableReference
+        let usesDiscoveredTable: Bool
         if let rawTable = settings.bigQueryTable?.trimmingCharacters(in: .whitespacesAndNewlines),
            !rawTable.isEmpty {
+            usesDiscoveredTable = false
             do {
                 tableRef = try BigQueryTableReference(rawValue: rawTable)
             } catch {
@@ -516,11 +527,9 @@ public final class MonitorStore: ObservableObject {
                 )
             }
         } else {
+            usesDiscoveredTable = true
             if let cached = discoveredTablesByProfileID[profile.id] {
-                guard let resolved = cached else {
-                    return .unconfigured
-                }
-                tableRef = resolved
+                tableRef = cached
             } else {
                 do {
                     let discovered = try await withTokenRetry(authMode: authMode) { token in
@@ -529,10 +538,10 @@ public final class MonitorStore: ObservableObject {
                             accessToken: token
                         )
                     }
-                    discoveredTablesByProfileID[profile.id] = discovered
                     guard let resolved = discovered else {
                         return .unconfigured
                     }
+                    discoveredTablesByProfileID[profile.id] = resolved
                     tableRef = resolved
                 } catch {
                     return mapErrorState(error, previous: previous)
@@ -548,22 +557,7 @@ public final class MonitorStore: ObservableObject {
             queryProjectID = profile.projectID
         }
 
-        let creditGrant: CreditGrantConfig?
-        if let amount = settings.creditGrantAmount, amount > 0 {
-            switch settings.creditGrantMode {
-            case .monthly:
-                creditGrant = try? CreditGrantConfig.monthly(amount: amount)
-            case .oneTime:
-                if let startDate = settings.creditGrantStartDate,
-                   !startDate.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    creditGrant = try? CreditGrantConfig.oneTime(amount: amount, startDate: startDate)
-                } else {
-                    creditGrant = nil
-                }
-            }
-        } else {
-            creditGrant = nil
-        }
+        let creditGrant = settings.creditGrant
 
         do {
             let snapshot = try await withTokenRetry(authMode: authMode) { token in
@@ -577,6 +571,9 @@ public final class MonitorStore: ObservableObject {
             }
             return .loaded(snapshot)
         } catch {
+            if usesDiscoveredTable, case .notFound = error as? GCPAPIError {
+                discoveredTablesByProfileID.removeValue(forKey: profile.id)
+            }
             return mapErrorState(error, previous: previous)
         }
     }
@@ -641,6 +638,8 @@ public final class MonitorStore: ObservableObject {
                 return .failed(errorMessage: "Permission denied (403): \(detail)", reauthCommand: nil)
             case .notFound(let detail):
                 return .failed(errorMessage: "Not found (404): \(detail)", reauthCommand: nil)
+            case .invalidRequest(let detail):
+                return .failed(errorMessage: detail, reauthCommand: nil)
             case .httpStatus(let code, let detail):
                 if let previous {
                     return .stale(previous, errorMessage: "HTTP \(code): \(detail)")

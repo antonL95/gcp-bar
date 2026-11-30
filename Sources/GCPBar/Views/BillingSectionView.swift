@@ -153,17 +153,17 @@ struct BillingSectionView: View {
 
                     VStack(alignment: .leading, spacing: 5) {
                         HStack {
-                            Text(balance.isMonthly ? "Monthly credits left" : "Est. credits left")
+                            Text(balance.grant.mode == .monthly ? "Monthly credits left" : "Est. credits left")
                                 .font(.caption.weight(.medium))
                             Spacer()
-                            Text("\(MonitorStore.formatCurrency(balance.remainingAmount, currency: balance.currency)) / \(MonitorStore.formatCurrency(balance.grantAmount, currency: balance.currency))")
+                            Text("\(MonitorStore.formatCurrency(balance.remainingAmount, currency: balance.currency)) / \(MonitorStore.formatCurrency(balance.grant.amount, currency: balance.currency))")
                                 .font(.caption.weight(.semibold))
                                 .monospacedDigit()
                                 .foregroundStyle(balance.remainingAmount > 0 ? Color.green : Color.orange)
                         }
 
                         GeometryReader { geo in
-                            let ratio = min(1.0, max(0.0, balance.creditsUsed / max(balance.grantAmount, 0.01)))
+                            let ratio = min(1.0, max(0.0, balance.creditsUsed / max(balance.grant.amount, 0.01)))
                             ZStack(alignment: .leading) {
                                 Capsule()
                                     .fill(Color.primary.opacity(0.1))
@@ -174,11 +174,12 @@ struct BillingSectionView: View {
                         }
                         .frame(height: 5)
 
-                        if balance.isMonthly {
+                        switch balance.grant {
+                        case .monthly:
                             Text("Used \(MonitorStore.formatCurrency(balance.creditsUsed, currency: balance.currency)) this month · resets monthly")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
-                        } else if let startDate = balance.startDate {
+                        case .oneTime(_, let startDate):
                             Text("Used \(MonitorStore.formatCurrency(balance.creditsUsed, currency: balance.currency)) since \(startDate)")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)

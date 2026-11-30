@@ -53,6 +53,43 @@ private actor MockHTTPClient: HTTPClient {
     }
 }
 
+private actor GatedProcessRunner: ProcessRunning {
+    private(set) var callCount = 0
+    private var openOutput: ProcessOutput?
+    private var waiters: [CheckedContinuation<ProcessOutput, Never>] = []
+
+    func run(executableURL: URL, arguments: [String]) async throws -> ProcessOutput {
+        callCount += 1
+        if let openOutput {
+            return openOutput
+        }
+        return await withCheckedContinuation { continuation in
+            waiters.append(continuation)
+        }
+    }
+
+    func open(with output: ProcessOutput) {
+        openOutput = output
+        let pending = waiters
+        waiters.removeAll()
+        for waiter in pending {
+            waiter.resume(returning: output)
+        }
+    }
+}
+
+private func makeGCloudComposite(runner: ProcessRunning) -> CompositeTokenProvider {
+    CompositeTokenProvider(
+        gcloudProvider: GCloudTokenProvider(
+            processRunner: runner,
+            executablePathProvider: { "/opt/homebrew/bin/gcloud" }
+        ),
+        serviceAccountProvider: ServiceAccountTokenProvider(keychain: InMemoryKeychainStore())
+    )
+}
+
+private let personalMode = AuthMode.gcloud(configurationName: "personal")
+
 final class AuthTests: XCTestCase {
     func testGCloudTokenProviderReturnsTrimmedToken() async throws {
         let runner = MockProcessRunner { _, args in
@@ -230,5 +267,88 @@ final class AuthTests: XCTestCase {
             base64 += String(repeating: "=", count: 4 - remainder)
         }
         return Data(base64Encoded: base64)
+    }
+    func testConcurrentTokenRequestsShareOneGCloudCall() async throws {
+        let runner = GatedProcessRunner()
+        let composite = makeGCloudComposite(runner: runner)
+
+        async let first = composite.accessToken(for: personalMode)
+        async let second = composite.accessToken(for: personalMode)
+        while await runner.callCount < 1 {
+            await Task.yield()
+        }
+        for _ in 0..<50 {
+            await Task.yield()
+        }
+        await runner.open(with: ProcessOutput(exitCode: 0, stdout: "ya29.a", stderr: ""))
+
+        let tokens = try await [first, second]
+        XCTAssertEqual(tokens, ["ya29.a", "ya29.a"])
+        let calls = await runner.callCount
+        XCTAssertEqual(calls, 1)
+    }
+
+    func testInvalidateDuringRefreshForcesNewToken() async throws {
+        let runner = GatedProcessRunner()
+        let composite = makeGCloudComposite(runner: runner)
+
+        let pending = Task { try await composite.accessToken(for: personalMode) }
+        while await runner.callCount < 1 {
+            await Task.yield()
+        }
+        await composite.invalidate(for: personalMode)
+        await runner.open(with: ProcessOutput(exitCode: 0, stdout: "ya29.a", stderr: ""))
+        _ = try await pending.value
+        await runner.open(with: ProcessOutput(exitCode: 0, stdout: "ya29.b", stderr: ""))
+
+        let token = try await composite.accessToken(for: personalMode)
+        XCTAssertEqual(token, "ya29.b")
+        let calls = await runner.callCount
+        XCTAssertEqual(calls, 2)
+    }
+
+    func testFailedRefreshIsNotCached() async throws {
+        let calls = AuthCallCounter()
+        let runner = MockProcessRunner { _, _ in
+            if calls.next() == 1 {
+                return ProcessOutput(exitCode: 1, stdout: "", stderr: "ERROR: invalid_grant")
+            }
+            return ProcessOutput(exitCode: 0, stdout: "ya29.ok", stderr: "")
+        }
+        let composite = makeGCloudComposite(runner: runner)
+
+        do {
+            _ = try await composite.accessToken(for: personalMode)
+            XCTFail("Expected reauthRequired")
+        } catch AuthError.reauthRequired {
+        }
+        let token = try await composite.accessToken(for: personalMode)
+        XCTAssertEqual(token, "ya29.ok")
+        let runs = await runner.callCount
+        XCTAssertEqual(runs, 2)
+    }
+
+    func testProcessRunnerTimesOut() async throws {
+        let runner = FoundationProcessRunner(timeout: 0.2)
+        let started = Date()
+        do {
+            _ = try await runner.run(executableURL: URL(fileURLWithPath: "/bin/sleep"), arguments: ["5"])
+            XCTFail("Expected timeout")
+        } catch let error as ProcessRunnerError {
+            XCTAssertEqual(error, .timedOut(seconds: 0.2))
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(started), 2)
+    }
+}
+
+private final class AuthCallCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+
+    func next() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        count += 1
+        return count
     }
 }

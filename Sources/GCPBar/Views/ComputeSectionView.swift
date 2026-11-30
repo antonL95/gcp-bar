@@ -4,8 +4,15 @@ import SwiftUI
 
 struct ComputeSectionView: View {
     let state: SectionState<ComputeSnapshot>
-    let liveRunningVMs: [RunningVM]
+    let liveRunningVMs: [RunningVM]?
     let selectedMonth: YearMonth
+
+    private var activePillLabel: String {
+        guard let liveRunningVMs else {
+            return "unknown"
+        }
+        return liveRunningVMs.count == 1 ? "1 active" : "\(liveRunningVMs.count) active"
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -14,12 +21,12 @@ struct ComputeSectionView: View {
                     .font(.system(.caption, design: .rounded, weight: .semibold))
                     .foregroundStyle(.secondary)
                 Spacer()
-                let count = liveRunningVMs.count
+                let count = liveRunningVMs?.count ?? 0
                 HStack(spacing: 5) {
                     Circle()
                         .fill(count > 0 ? Color.green : Color.secondary.opacity(0.4))
                         .frame(width: 6, height: 6)
-                    Text(count == 1 ? "1 active" : "\(count) active")
+                    Text(activePillLabel)
                         .font(.system(size: 10.5, weight: .semibold, design: .rounded))
                         .foregroundStyle(count > 0 ? Color.green : Color.secondary)
                 }
@@ -31,7 +38,7 @@ struct ComputeSectionView: View {
                 )
             }
 
-            if !liveRunningVMs.isEmpty {
+            if let liveRunningVMs, !liveRunningVMs.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
                     ForEach(liveRunningVMs) { vm in
                         HStack(spacing: 8) {

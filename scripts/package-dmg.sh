@@ -15,42 +15,11 @@ APP_DIR="${DIST_DIR}/GCPBar.app"
 DMG_STAGING="${DIST_DIR}/dmg-staging"
 DMG_NAME="GCPBar-${VERSION}.dmg"
 DMG_PATH="${DIST_DIR}/${DMG_NAME}"
-EXTRA_FLAGS=()
-
-if [[ -n "${SWIFT_EXTRA_FLAGS:-}" ]]; then
-  read -r -a EXTRA_FLAGS <<< "${SWIFT_EXTRA_FLAGS}"
-fi
 
 cd "${ROOT_DIR}"
-
-if [[ "${UNIVERSAL}" == "1" ]]; then
-  swift build -c release --arch arm64 --arch x86_64 --scratch-path "${SCRATCH_PATH}" ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"}
-  BIN_DIR="$(swift build -c release --arch arm64 --arch x86_64 --scratch-path "${SCRATCH_PATH}" ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"} --show-bin-path)"
-else
-  swift build -c release --scratch-path "${SCRATCH_PATH}" ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"}
-  BIN_DIR="$(swift build -c release --scratch-path "${SCRATCH_PATH}" ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"} --show-bin-path)"
-fi
-
-BIN_PATH="${BIN_DIR}/GCPBar"
-
-rm -rf "${APP_DIR}" "${DMG_STAGING}" "${DMG_PATH}" "${DMG_PATH}.sha256"
-mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources"
-cp "${BIN_PATH}" "${APP_DIR}/Contents/MacOS/GCPBar"
-cp "${ROOT_DIR}/Resources/Info.plist" "${APP_DIR}/Contents/Info.plist"
-if [[ -f "${ROOT_DIR}/Resources/AppIcon.icns" ]]; then
-  cp "${ROOT_DIR}/Resources/AppIcon.icns" "${APP_DIR}/Contents/Resources/AppIcon.icns"
-fi
-/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION#v}" "${APP_DIR}/Contents/Info.plist"
-chmod +x "${APP_DIR}/Contents/MacOS/GCPBar"
-
-if [[ "${SIGN_IDENTITY}" == "-" ]]; then
-  codesign --force --sign - "${APP_DIR}/Contents/MacOS/GCPBar"
-  codesign --force --sign - "${APP_DIR}"
-else
-  codesign --force --options runtime --timestamp --sign "${SIGN_IDENTITY}" "${APP_DIR}/Contents/MacOS/GCPBar"
-  codesign --force --options runtime --timestamp --sign "${SIGN_IDENTITY}" "${APP_DIR}"
-fi
-codesign --verify --strict --verbose=2 "${APP_DIR}"
+rm -rf "${DMG_STAGING}" "${DMG_PATH}" "${DMG_PATH}.sha256"
+VERSION="${VERSION}" UNIVERSAL="${UNIVERSAL}" SIGN_IDENTITY="${SIGN_IDENTITY}" SCRATCH_PATH="${SCRATCH_PATH}" \
+  "${ROOT_DIR}/scripts/bundle-app.sh"
 
 mkdir -p "${DMG_STAGING}"
 cp -R "${APP_DIR}" "${DMG_STAGING}/GCPBar.app"

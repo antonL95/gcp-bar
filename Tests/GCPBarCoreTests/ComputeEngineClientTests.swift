@@ -13,6 +13,46 @@ private actor ComputeStubHTTPClient: HTTPClient {
     }
 }
 
+private let zoneURL = "https://www.googleapis.com/compute/v1/projects/p/zones/europe-west4-a"
+
+private func operationsJSON(_ operations: [(type: String, name: String, endTime: String)]) -> String {
+    let items = operations.map { op in
+        #"{"operationType":"\#(op.type)","targetLink":"\#(zoneURL)/instances/\#(op.name)","endTime":"\#(op.endTime)"}"#
+    }
+    return #"{"items":{"zones/europe-west4-a":{"operations":[\#(items.joined(separator: ","))]}}}"#
+}
+
+private func instancesJSON(_ instances: [(name: String, lastStart: String)]) -> String {
+    let items = instances.map { vm in
+        #"{"id":"\#(vm.name)","name":"\#(vm.name)","status":"RUNNING","zone":"\#(zoneURL)","machineType":"\#(zoneURL)/machineTypes/e2-micro","lastStartTimestamp":"\#(vm.lastStart)"}"#
+    }
+    return #"{"items":{"zones/europe-west4-a":{"instances":[\#(items.joined(separator: ","))]}}}"#
+}
+
+private func fetchSnapshot(
+    month: String,
+    now: String,
+    operations: [(type: String, name: String, endTime: String)],
+    running: [(name: String, lastStart: String)] = []
+) async throws -> ComputeSnapshot {
+    let instances = instancesJSON(running)
+    let ops = operationsJSON(operations)
+    let http = ComputeStubHTTPClient { request in
+        if request.url?.absoluteString.contains("/aggregated/instances") == true {
+            return HTTPResponse(statusCode: 200, data: Data(instances.utf8))
+        }
+        return HTTPResponse(statusCode: 200, data: Data(ops.utf8))
+    }
+    return try await ComputeEngineClient(httpClient: http).fetchMonthlyCompute(
+        projectID: "p",
+        month: try XCTUnwrap(YearMonth(isoString: month)),
+        vmNamePrefix: "",
+        hourlyRateUSD: 0.059,
+        accessToken: "t",
+        now: try XCTUnwrap(ISO8601DateFormatter().date(from: now))
+    )
+}
+
 final class ComputeEngineClientTests: XCTestCase {
     func testCompletedAndActiveVMCalculationMatchesUsageShSemantics() async throws {
         let now = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-11-15T12:10:00Z"))
@@ -110,7 +150,6 @@ final class ComputeEngineClientTests: XCTestCase {
         XCTAssertEqual(snapshot.runningVMs[0].machineType, "c3d-standard-4")
 
         XCTAssertEqual(snapshot.completedVMCount, 2)
-        XCTAssertEqual(snapshot.activeVMCount, 1)
         XCTAssertEqual(snapshot.completedMinutes, 11.0, accuracy: 0.001)
         XCTAssertEqual(snapshot.activeMinutes, 5.0, accuracy: 0.001)
         XCTAssertEqual(snapshot.totalMinutes, 16.0, accuracy: 0.001)
@@ -306,8 +345,63 @@ final class ComputeEngineClientTests: XCTestCase {
 
         XCTAssertEqual(snapshot.completedVMCount, 2)
         XCTAssertEqual(snapshot.completedMinutes, 30.0, accuracy: 0.001)
-        XCTAssertEqual(snapshot.activeVMCount, 1)
         let expectedBastionMinutes = now.timeIntervalSince(month.startDateUTC) / 60.0
         XCTAssertEqual(snapshot.activeMinutes, expectedBastionMinutes, accuracy: 0.001)
+    }
+    func testStoppedVMStopsAccruingActiveTime() async throws {
+        let snapshot = try await fetchSnapshot(
+            month: "2026-11",
+            now: "2026-11-15T12:00:00Z",
+            operations: [("insert", "vm-a", "2026-11-15T10:00:00Z"), ("stop", "vm-a", "2026-11-15T11:00:00Z")]
+        )
+        XCTAssertEqual(snapshot.completedMinutes, 60, accuracy: 0.01)
+        XCTAssertEqual(snapshot.activeMinutes, 0, accuracy: 0.01)
+    }
+
+    func testRestartedVMCountsOnlyRunningPeriods() async throws {
+        let snapshot = try await fetchSnapshot(
+            month: "2026-11",
+            now: "2026-11-15T12:00:00Z",
+            operations: [
+                ("insert", "vm-a", "2026-11-15T08:00:00Z"),
+                ("stop", "vm-a", "2026-11-15T09:00:00Z"),
+                ("start", "vm-a", "2026-11-15T11:00:00Z")
+            ],
+            running: [("vm-a", "2026-11-15T11:00:00Z")]
+        )
+        XCTAssertEqual(snapshot.completedMinutes, 60, accuracy: 0.01)
+        XCTAssertEqual(snapshot.activeMinutes, 60, accuracy: 0.01)
+    }
+
+    func testPreemptedSpotVMClosesInterval() async throws {
+        let snapshot = try await fetchSnapshot(
+            month: "2026-11",
+            now: "2026-11-15T12:00:00Z",
+            operations: [
+                ("insert", "vm-a", "2026-11-15T10:00:00Z"),
+                ("compute.instances.preempted", "vm-a", "2026-11-15T10:30:00Z")
+            ]
+        )
+        XCTAssertEqual(snapshot.completedMinutes, 30, accuracy: 0.01)
+        XCTAssertEqual(snapshot.activeMinutes, 0, accuracy: 0.01)
+    }
+
+    func testOpenInsertWithoutRunningVMIsIgnoredInCurrentMonth() async throws {
+        let snapshot = try await fetchSnapshot(
+            month: "2026-11",
+            now: "2026-11-15T12:00:00Z",
+            operations: [("insert", "vm-a", "2026-11-15T10:00:00Z")]
+        )
+        XCTAssertEqual(snapshot.completedMinutes, 0, accuracy: 0.01)
+        XCTAssertEqual(snapshot.activeMinutes, 0, accuracy: 0.01)
+    }
+
+    func testOpenInsertInPastMonthCountsToMonthEnd() async throws {
+        let snapshot = try await fetchSnapshot(
+            month: "2026-10",
+            now: "2026-11-15T12:00:00Z",
+            operations: [("insert", "vm-a", "2026-10-31T23:00:00Z")]
+        )
+        XCTAssertEqual(snapshot.activeMinutes, 60, accuracy: 0.01)
     }
 }

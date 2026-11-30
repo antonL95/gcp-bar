@@ -35,6 +35,7 @@ public enum GCPAPIError: Error, Equatable, Sendable {
     case forbidden(String)
     case notFound(String)
     case httpStatus(Int, String)
+    case invalidRequest(String)
 
     public static func from(response: HTTPResponse) -> GCPAPIError? {
         guard !(200...299).contains(response.statusCode) else {

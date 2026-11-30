@@ -35,10 +35,15 @@ public struct GCloudTokenProvider: Sendable {
             throw AuthError.gcloudNotFound
         }
 
-        let output = try await processRunner.run(
-            executableURL: URL(fileURLWithPath: executablePath),
-            arguments: ["auth", "print-access-token", "--configuration=\(configurationName)"]
-        )
+        let output: ProcessOutput
+        do {
+            output = try await processRunner.run(
+                executableURL: URL(fileURLWithPath: executablePath),
+                arguments: ["auth", "print-access-token", "--configuration=\(configurationName)"]
+            )
+        } catch ProcessRunnerError.timedOut(let seconds) {
+            throw AuthError.tokenExchangeFailed("gcloud did not respond within \(Int(seconds)) seconds")
+        }
 
         let token = output.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
         if output.exitCode == 0, !token.isEmpty {

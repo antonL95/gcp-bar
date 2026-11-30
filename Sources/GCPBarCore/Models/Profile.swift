@@ -82,6 +82,10 @@ public struct ProfileSettings: Hashable, Codable, Sendable {
             creditGrantMode = .monthly
         }
     }
+    public var creditGrant: CreditGrantConfig? {
+        guard let creditGrantAmount else { return nil }
+        return try? CreditGrantConfig(mode: creditGrantMode, amount: creditGrantAmount, startDate: creditGrantStartDate)
+    }
 }
 
 public struct GlobalSettings: Hashable, Codable, Sendable {

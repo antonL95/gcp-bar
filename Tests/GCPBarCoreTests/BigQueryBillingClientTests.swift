@@ -50,7 +50,8 @@ final class BigQueryBillingClientTests: XCTestCase {
                 { "v": "-1.90" },
                 { "v": "8.10" },
                 { "v": "120.5" },
-                { "v": "seconds" }
+                { "v": "seconds" },
+                { "v": "-1.90" }
               ]
             },
             {
@@ -63,7 +64,8 @@ final class BigQueryBillingClientTests: XCTestCase {
                 { "v": "0" },
                 { "v": "4.05" },
                 { "v": "50000" },
-                { "v": "requests" }
+                { "v": "requests" },
+                { "v": "0" }
               ]
             },
             {
@@ -76,7 +78,8 @@ final class BigQueryBillingClientTests: XCTestCase {
                 { "v": "0" },
                 { "v": "2.17" },
                 { "v": "12.0" },
-                { "v": "byte-seconds" }
+                { "v": "byte-seconds" },
+                { "v": "0" }
               ]
             },
             {
@@ -89,7 +92,8 @@ final class BigQueryBillingClientTests: XCTestCase {
                 { "v": "-1.50" },
                 { "v": "-1.50" },
                 { "v": "0" },
-                { "v": null }
+                { "v": null },
+                { "v": "-1.50" }
               ]
             }
           ]
@@ -169,7 +173,8 @@ final class BigQueryBillingClientTests: XCTestCase {
                 { "v": "-12.00" },
                 { "v": "0.00" },
                 { "v": "60" },
-                { "v": "seconds" }
+                { "v": "seconds" },
+                { "v": "-12.00" }
               ]
             }
           ]
@@ -195,7 +200,7 @@ final class BigQueryBillingClientTests: XCTestCase {
         let client = BigQueryBillingClient(httpClient: http)
         let table = try BigQueryTableReference(rawValue: "billing-proj.billing_export.gcp_billing_export_v1_123456")
         let month = try XCTUnwrap(YearMonth(isoString: "2026-11"))
-        let grant = try CreditGrantConfig.oneTime(amount: 300.0, startDate: "2026-10-01")
+        let grant = CreditGrantConfig.oneTime(amount: 300.0, startDate: "2026-10-01")
 
         let snapshot = try await client.fetchMonthlyBilling(
             tableReference: table,
@@ -209,11 +214,10 @@ final class BigQueryBillingClientTests: XCTestCase {
         XCTAssertEqual(snapshot.creditsTotal, -12.00, accuracy: 0.001)
         XCTAssertEqual(snapshot.totalNetCost, 0.00, accuracy: 0.001)
         let balance = try XCTUnwrap(snapshot.creditBalance)
-        XCTAssertEqual(balance.grantAmount, 300.0, accuracy: 0.001)
+        XCTAssertEqual(balance.grant.amount, 300.0, accuracy: 0.001)
         XCTAssertEqual(balance.creditsUsed, 42.50, accuracy: 0.001)
         XCTAssertEqual(balance.remainingAmount, 257.50, accuracy: 0.001)
-        XCTAssertEqual(balance.startDate, "2026-10-01")
-        XCTAssertFalse(balance.isMonthly)
+        XCTAssertEqual(balance.grant, .oneTime(amount: 300.0, startDate: "2026-10-01"))
         XCTAssertEqual(snapshot.projects[0].grossCost, 12.00, accuracy: 0.001)
         XCTAssertEqual(snapshot.services[0].grossCost, 12.00, accuracy: 0.001)
     }
@@ -233,7 +237,8 @@ final class BigQueryBillingClientTests: XCTestCase {
                 { "v": "-8.50" },
                 { "v": "0.00" },
                 { "v": "60" },
-                { "v": "seconds" }
+                { "v": "seconds" },
+                { "v": "-8.50" }
               ]
             }
           ]
@@ -243,8 +248,8 @@ final class BigQueryBillingClientTests: XCTestCase {
         {
           "jobComplete": true,
           "rows": [
-            { "f": [{ "v": "Google AI Pro Monthly Credit" }, { "v": "PROMOTION" }, { "v": "-6.50" }] },
-            { "f": [{ "v": "Free Tier" }, { "v": "FREE_TIER" }, { "v": "-2.00" }] }
+            { "f": [{ "v": "Google AI Pro Monthly Credit" }, { "v": "PROMOTION" }, { "v": "-6.50" }, { "v": "-6.50" }] },
+            { "f": [{ "v": "Free Tier" }, { "v": "FREE_TIER" }, { "v": "-2.00" }, { "v": "-2.00" }] }
           ]
         }
         """
@@ -260,7 +265,7 @@ final class BigQueryBillingClientTests: XCTestCase {
         let client = BigQueryBillingClient(httpClient: http)
         let table = try BigQueryTableReference(rawValue: "billing-proj.billing_export.gcp_billing_export_v1_123456")
         let month = try XCTUnwrap(YearMonth(isoString: "2026-11"))
-        let grant = try CreditGrantConfig.monthly(amount: 10.0)
+        let grant = CreditGrantConfig.monthly(amount: 10.0)
 
         let snapshot = try await client.fetchMonthlyBilling(
             tableReference: table,
@@ -277,10 +282,9 @@ final class BigQueryBillingClientTests: XCTestCase {
         XCTAssertEqual(snapshot.creditItems[1].name, "Free Tier")
 
         let balance = try XCTUnwrap(snapshot.creditBalance)
-        XCTAssertTrue(balance.isMonthly)
-        XCTAssertNil(balance.startDate)
+        XCTAssertEqual(balance.grant, .monthly(amount: 10.0))
         XCTAssertEqual(balance.currency, "USD")
-        XCTAssertEqual(balance.grantAmount, 10.0, accuracy: 0.001)
+        XCTAssertEqual(balance.grant.amount, 10.0, accuracy: 0.001)
         XCTAssertEqual(balance.creditsUsed, 6.50, accuracy: 0.001)
         XCTAssertEqual(balance.remainingAmount, 3.50, accuracy: 0.001)
     }
@@ -328,7 +332,7 @@ final class BigQueryBillingClientTests: XCTestCase {
         let client = BigQueryBillingClient(httpClient: http)
         let table = try BigQueryTableReference(rawValue: "billing-proj.billing_export.gcp_billing_export_v1_123456")
         let month = try XCTUnwrap(YearMonth(isoString: "2026-11"))
-        let grant = try CreditGrantConfig.monthly(amount: 30.0)
+        let grant = CreditGrantConfig.monthly(amount: 30.0)
 
         let snapshot = try await client.fetchMonthlyBilling(
             tableReference: table,
@@ -347,7 +351,7 @@ final class BigQueryBillingClientTests: XCTestCase {
 
         let balance = try XCTUnwrap(snapshot.creditBalance)
         XCTAssertEqual(balance.currency, "USD")
-        XCTAssertEqual(balance.grantAmount, 30.0, accuracy: 0.001)
+        XCTAssertEqual(balance.grant.amount, 30.0, accuracy: 0.001)
         XCTAssertEqual(balance.creditsUsed, 8.0, accuracy: 0.001)
         XCTAssertEqual(balance.remainingAmount, 22.0, accuracy: 0.001)
 
@@ -403,7 +407,7 @@ final class BigQueryBillingClientTests: XCTestCase {
         let client = BigQueryBillingClient(httpClient: http)
         let table = try BigQueryTableReference(rawValue: "billing-proj.billing_export.gcp_billing_export_v1_123456")
         let month = try XCTUnwrap(YearMonth(isoString: "2026-11"))
-        let grant = try CreditGrantConfig.monthly(amount: 30.0)
+        let grant = CreditGrantConfig.monthly(amount: 30.0)
 
         let snapshot = try await client.fetchMonthlyBilling(
             tableReference: table,
@@ -461,7 +465,7 @@ final class BigQueryBillingClientTests: XCTestCase {
         let client = BigQueryBillingClient(httpClient: http)
         let table = try BigQueryTableReference(rawValue: "billing-proj.billing_export.gcp_billing_export_v1_123456")
         let month = try XCTUnwrap(YearMonth(isoString: "2026-11"))
-        let grant = try CreditGrantConfig.oneTime(amount: 300.0, startDate: "2026-10-01")
+        let grant = CreditGrantConfig.oneTime(amount: 300.0, startDate: "2026-10-01")
 
         let snapshot = try await client.fetchMonthlyBilling(
             tableReference: table,
@@ -474,7 +478,7 @@ final class BigQueryBillingClientTests: XCTestCase {
         XCTAssertEqual(snapshot.currency, "CZK")
         let balance = try XCTUnwrap(snapshot.creditBalance)
         XCTAssertEqual(balance.currency, "USD")
-        XCTAssertEqual(balance.grantAmount, 300.0, accuracy: 0.001)
+        XCTAssertEqual(balance.grant.amount, 300.0, accuracy: 0.001)
         XCTAssertEqual(balance.creditsUsed, 12.50, accuracy: 0.001)
         XCTAssertEqual(balance.remainingAmount, 287.50, accuracy: 0.001)
 
@@ -543,7 +547,7 @@ final class BigQueryBillingClientTests: XCTestCase {
           "jobReference": { "projectId": "query-proj", "jobId": "job-123", "location": "EU" },
           "pageToken": "tok-2",
           "rows": [
-            { "f": [{ "v": "proj-a" }, { "v": "Alpha" }, { "v": "Compute Engine" }, { "v": "USD" }, { "v": "5.00" }, { "v": "0" }, { "v": "5.00" }, { "v": "10" }, { "v": "seconds" }] }
+            { "f": [{ "v": "proj-a" }, { "v": "Alpha" }, { "v": "Compute Engine" }, { "v": "USD" }, { "v": "5.00" }, { "v": "0" }, { "v": "5.00" }, { "v": "10" }, { "v": "seconds" }, { "v": "0" }] }
           ]
         }
         """
@@ -552,7 +556,7 @@ final class BigQueryBillingClientTests: XCTestCase {
           "jobComplete": true,
           "jobReference": { "projectId": "query-proj", "jobId": "job-123", "location": "EU" },
           "rows": [
-            { "f": [{ "v": "proj-b" }, { "v": "Beta" }, { "v": "Cloud Run" }, { "v": "USD" }, { "v": "3.25" }, { "v": "0" }, { "v": "3.25" }, { "v": "20" }, { "v": "requests" }] }
+            { "f": [{ "v": "proj-b" }, { "v": "Beta" }, { "v": "Cloud Run" }, { "v": "USD" }, { "v": "3.25" }, { "v": "0" }, { "v": "3.25" }, { "v": "20" }, { "v": "requests" }, { "v": "0" }] }
           ]
         }
         """
@@ -601,7 +605,7 @@ final class BigQueryBillingClientTests: XCTestCase {
             )
             XCTFail("Expected invalid project ID error")
         } catch let error as GCPAPIError {
-            guard case .httpStatus(0, _) = error else {
+            guard case .invalidRequest = error else {
                 XCTFail("Unexpected error: \(error)")
                 return
             }
@@ -641,5 +645,89 @@ final class BigQueryBillingClientTests: XCTestCase {
         } catch let error as GCPAPIError {
             XCTAssertEqual(error, .notFound("Not found: Table p:d.t"))
         }
+    }
+    func testBillingCostRowRejectsWrongColumnCount() {
+        XCTAssertThrowsError(try BillingCostRow(fields: Array(repeating: "0", count: 9))) { error in
+            XCTAssertEqual(error as? BigQueryValidationError, .unexpectedColumnCount(expected: 10, actual: 9))
+        }
+    }
+
+    func testPartitionFallbackRetriesWhenJobErrorMentionsPartitionTime() async throws {
+        try await assertPartitionFallback(
+            firstResponse: HTTPResponse(
+                statusCode: 200,
+                data: Data(#"{"jobComplete":true,"errors":[{"message":"Unrecognized name: _PARTITIONTIME"}]}"#.utf8)
+            )
+        )
+    }
+
+    func testPartitionFallbackRetriesOnHTTP400() async throws {
+        try await assertPartitionFallback(
+            firstResponse: HTTPResponse(
+                statusCode: 400,
+                data: Data(#"{"error":{"message":"Unrecognized name: _PARTITIONTIME at [12:7]"}}"#.utf8)
+            )
+        )
+    }
+
+    private func assertPartitionFallback(firstResponse: HTTPResponse) async throws {
+        let rowsJSON = #"{"jobComplete":true,"rows":[{"f":[{"v":"p"},{"v":"P"},{"v":"Compute Engine"},{"v":"USD"},{"v":"3.00"},{"v":"0"},{"v":"3.00"},{"v":"1"},{"v":"seconds"},{"v":"0"}]}]}"#
+        let bodies = QueryBodyRecorder()
+        let http = StubHTTPClient { request in
+            let body = request.httpBody.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+            if bodies.append(body) == 1 {
+                return firstResponse
+            }
+            return HTTPResponse(statusCode: 200, data: Data(rowsJSON.utf8))
+        }
+        let client = BigQueryBillingClient(httpClient: http)
+
+        let snapshot = try await client.fetchMonthlyBilling(
+            tableReference: try BigQueryTableReference(rawValue: "p.d.t"),
+            queryProjectID: "p",
+            month: try XCTUnwrap(YearMonth(isoString: "2026-11")),
+            accessToken: "t"
+        )
+
+        XCTAssertEqual(snapshot.totalNetCost, 3.0, accuracy: 0.001)
+        let recorded = bodies.all
+        XCTAssertEqual(recorded.count, 2)
+        XCTAssertTrue(recorded[0].contains("_PARTITIONTIME"))
+        XCTAssertFalse(recorded[1].contains("_PARTITIONTIME"))
+    }
+    func testCreditGrantInitValidates() throws {
+        XCTAssertThrowsError(try CreditGrantConfig(mode: .monthly, amount: 0, startDate: nil))
+        XCTAssertThrowsError(try CreditGrantConfig(mode: .oneTime, amount: 300, startDate: "2026-13-40"))
+        XCTAssertThrowsError(try CreditGrantConfig(mode: .oneTime, amount: 300, startDate: ""))
+        XCTAssertThrowsError(try CreditGrantConfig(mode: .oneTime, amount: 300, startDate: nil))
+        XCTAssertEqual(try CreditGrantConfig(mode: .monthly, amount: 10, startDate: "2026-01-01"), .monthly(amount: 10))
+        XCTAssertEqual(
+            try CreditGrantConfig(mode: .oneTime, amount: 300, startDate: " 2026-01-15 "),
+            .oneTime(amount: 300, startDate: "2026-01-15")
+        )
+    }
+
+    func testCreditBalanceRemainingNeverNegative() {
+        let balance = CreditBalance(grant: .monthly(amount: 10), creditsUsed: 12)
+        XCTAssertEqual(balance.remainingAmount, 0)
+        XCTAssertEqual(balance.currency, "USD")
+    }
+}
+
+private final class QueryBodyRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var bodies: [String] = []
+
+    func append(_ body: String) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        bodies.append(body)
+        return bodies.count
+    }
+
+    var all: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return bodies
     }
 }

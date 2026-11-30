@@ -25,6 +25,7 @@ private actor StubTokenProvider: AccessTokenProviding {
 private actor StubBillingClient: BigQueryBillingFetching {
     var handler: @Sendable (YearMonth) throws -> BillingSnapshot
     var discoveredTable: BigQueryTableReference?
+    private(set) var discoverCallCount = 0
 
     init(
         discoveredTable: BigQueryTableReference? = nil,
@@ -38,11 +39,16 @@ private actor StubBillingClient: BigQueryBillingFetching {
         handler = newHandler
     }
 
+    func setDiscoveredTable(_ table: BigQueryTableReference?) {
+        discoveredTable = table
+    }
+
     func discoverBillingExportTable(
         preferredProjectID: String,
         accessToken: String
     ) async throws -> BigQueryTableReference? {
-        discoveredTable
+        discoverCallCount += 1
+        return discoveredTable
     }
 
     func fetchMonthlyBilling(
@@ -77,6 +83,63 @@ private actor StubComputeClient: ComputeEngineFetching {
     ) async throws -> ComputeSnapshot {
         try handler(month)
     }
+}
+
+private actor StubUpdater: AppUpdating {
+    let release: ReleaseInfo
+    private(set) var installStarted = false
+    private var installContinuation: CheckedContinuation<Void, Error>?
+
+    private var holdChecks = false
+    private(set) var heldCheckCount = 0
+    private var checkContinuations: [CheckedContinuation<Void, Never>] = []
+
+    init(release: ReleaseInfo) {
+        self.release = release
+    }
+
+    func checkForUpdates(currentVersion: String) async throws -> ReleaseInfo? {
+        if holdChecks {
+            heldCheckCount += 1
+            await withCheckedContinuation { continuation in
+                checkContinuations.append(continuation)
+            }
+        }
+        return release
+    }
+
+    func setHoldChecks(_ hold: Bool) {
+        holdChecks = hold
+    }
+
+    func releaseHeldChecks() {
+        let pending = checkContinuations
+        checkContinuations.removeAll()
+        for continuation in pending {
+            continuation.resume()
+        }
+    }
+
+    func downloadAndInstall(release: ReleaseInfo, targetAppURL: URL) async throws {
+        installStarted = true
+        try await withCheckedThrowingContinuation { continuation in
+            installContinuation = continuation
+        }
+    }
+
+    func finishInstall(throwing error: Error) {
+        installContinuation?.resume(throwing: error)
+        installContinuation = nil
+    }
+}
+
+private func makeRelease() -> ReleaseInfo {
+    ReleaseInfo(
+        version: SemanticVersion("0.2.0")!,
+        tagName: "v0.2.0",
+        dmgURL: URL(string: "https://example.com/GCPBar-v0.2.0.dmg")!,
+        sha256URL: URL(string: "https://example.com/GCPBar-v0.2.0.dmg.sha256")!
+    )
 }
 
 private final class StubKeychain: KeychainStoring, @unchecked Sendable {
@@ -145,11 +208,8 @@ final class MonitorStoreTests: XCTestCase {
                     RunningVM(id: "2", name: "vm-2", zone: "europe-west4-a", machineType: "c3d-standard-4", startedAt: Date())
                 ],
                 completedVMCount: 1,
-                activeVMCount: 2,
                 completedMinutes: 10,
                 activeMinutes: 20,
-                totalMinutes: 30,
-                estimatedCostUSD: 0.14,
                 hourlyRateUSD: 0.059,
                 fetchedAt: Date()
             )
@@ -173,11 +233,8 @@ final class MonitorStoreTests: XCTestCase {
                 month: month,
                 runningVMs: [],
                 completedVMCount: 1,
-                activeVMCount: 0,
                 completedMinutes: 142,
                 activeMinutes: 0,
-                totalMinutes: 142,
-                estimatedCostUSD: 0.14,
                 hourlyRateUSD: 0.059,
                 fetchedAt: Date()
             )
@@ -222,11 +279,8 @@ final class MonitorStoreTests: XCTestCase {
                 month: month,
                 runningVMs: [],
                 completedVMCount: 0,
-                activeVMCount: 0,
                 completedMinutes: 0,
                 activeMinutes: 0,
-                totalMinutes: 0,
-                estimatedCostUSD: 0,
                 hourlyRateUSD: 0.059,
                 fetchedAt: Date()
             )
@@ -286,11 +340,8 @@ final class MonitorStoreTests: XCTestCase {
                 month: month,
                 runningVMs: [],
                 completedVMCount: 2,
-                activeVMCount: 0,
                 completedMinutes: 20,
                 activeMinutes: 0,
-                totalMinutes: 20,
-                estimatedCostUSD: 0.02,
                 hourlyRateUSD: 0.059,
                 fetchedAt: Date()
             )
@@ -392,11 +443,8 @@ final class MonitorStoreTests: XCTestCase {
                 month: month,
                 runningVMs: [],
                 completedVMCount: 3,
-                activeVMCount: 0,
                 completedMinutes: 30,
                 activeMinutes: 0,
-                totalMinutes: 30,
-                estimatedCostUSD: 0.03,
                 hourlyRateUSD: 0.059,
                 fetchedAt: Date()
             )
@@ -453,11 +501,8 @@ final class MonitorStoreTests: XCTestCase {
                 month: month,
                 runningVMs: [],
                 completedVMCount: 0,
-                activeVMCount: 0,
                 completedMinutes: 0,
                 activeMinutes: 0,
-                totalMinutes: 0,
-                estimatedCostUSD: 0,
                 hourlyRateUSD: 0.059,
                 fetchedAt: Date()
             )
@@ -479,6 +524,320 @@ final class MonitorStoreTests: XCTestCase {
             XCTAssertEqual(snapshot.totalNetCost, 0.0, accuracy: 0.001)
         } else {
             XCTFail("Expected auto-discovered BigQuery table to load billing snapshot")
+        }
+    }
+    private func makeEmptyComputeClient() -> StubComputeClient {
+        StubComputeClient { month in
+            ComputeSnapshot(
+                month: month,
+                runningVMs: [],
+                completedVMCount: 0,
+                completedMinutes: 0,
+                activeMinutes: 0,
+                hourlyRateUSD: 0.059,
+                fetchedAt: Date()
+            )
+        }
+    }
+
+    private func makeGCloudProfile() -> Profile {
+        Profile(
+            id: "gcloud:personal",
+            displayName: "personal",
+            projectID: "proj-1",
+            authMode: .gcloud(configurationName: "personal"),
+            isDiscovered: true
+        )
+    }
+
+    func testRetriesDiscoveryAfterNoTableFound() async throws {
+        let (defaults, suite) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let profile = makeGCloudProfile()
+        let billingClient = StubBillingClient(discoveredTable: nil) { month in
+            makeBillingSnapshot(month)
+        }
+        let store = MonitorStore(
+            profileStore: ProfileStore(userDefaults: defaults),
+            keychain: StubKeychain(),
+            tokenProvider: StubTokenProvider(),
+            billingClient: billingClient,
+            computeClient: makeEmptyComputeClient(),
+            discoveredProfilesProvider: { [profile] }
+        )
+
+        await store.refreshNow()
+        XCTAssertEqual(store.currentMonthBilling, .unconfigured)
+
+        await billingClient.setDiscoveredTable(try BigQueryTableReference(rawValue: "proj-1.billing.export_v1"))
+        await store.refreshNow()
+
+        guard case .loaded = store.currentMonthBilling else {
+            return XCTFail("Expected billing to load after the table appears, got \(store.currentMonthBilling)")
+        }
+        let discoverCalls = await billingClient.discoverCallCount
+        XCTAssertEqual(discoverCalls, 2)
+    }
+
+    func testDropsDiscoveredTableAfterNotFound() async throws {
+        let (defaults, suite) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let profile = makeGCloudProfile()
+        let calls = CallCounter()
+        let billingClient = StubBillingClient(
+            discoveredTable: try BigQueryTableReference(rawValue: "proj-1.billing.export_v1")
+        ) { month in
+            if calls.next() == 1 {
+                throw GCPAPIError.notFound("Not found: Table")
+            }
+            return makeBillingSnapshot(month)
+        }
+        let store = MonitorStore(
+            profileStore: ProfileStore(userDefaults: defaults),
+            keychain: StubKeychain(),
+            tokenProvider: StubTokenProvider(),
+            billingClient: billingClient,
+            computeClient: makeEmptyComputeClient(),
+            discoveredProfilesProvider: { [profile] }
+        )
+
+        await store.refreshNow()
+        await store.refreshNow()
+
+        guard case .loaded = store.currentMonthBilling else {
+            return XCTFail("Expected billing to load after rediscovery, got \(store.currentMonthBilling)")
+        }
+        let discoverCalls = await billingClient.discoverCallCount
+        XCTAssertEqual(discoverCalls, 2)
+    }
+
+    func testRemovingServiceAccountProfileClearsItsSettings() async throws {
+        let (defaults, suite) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let profileStore = ProfileStore(userDefaults: defaults)
+        let id = "sa:proj-1:abcd1234"
+        let profile = Profile(
+            id: id,
+            displayName: "proj-1",
+            projectID: "proj-1",
+            account: "reader@proj-1.iam.gserviceaccount.com",
+            authMode: .serviceAccount(keychainAccount: id, clientEmail: "reader@proj-1.iam.gserviceaccount.com"),
+            isDiscovered: false
+        )
+        profileStore.appendManualProfile(profile)
+        profileStore.saveSettings(ProfileSettings(vmNamePrefix: "ghr-"), for: id)
+        let store = MonitorStore(
+            profileStore: profileStore,
+            keychain: StubKeychain(),
+            tokenProvider: StubTokenProvider(),
+            billingClient: StubBillingClient { month in makeBillingSnapshot(month) },
+            computeClient: makeEmptyComputeClient(),
+            discoveredProfilesProvider: { [] }
+        )
+
+        await store.removeServiceAccountProfile(id)
+
+        XCTAssertTrue(profileStore.loadManualProfiles().isEmpty)
+        XCTAssertEqual(profileStore.settings(for: id), ProfileSettings())
+    }
+    func testCheckingForUpdatesDuringInstallKeepsInstallingState() async throws {
+        let (defaults, suite) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let updater = StubUpdater(release: makeRelease())
+        let store = MonitorStore(
+            profileStore: ProfileStore(userDefaults: defaults),
+            keychain: StubKeychain(),
+            tokenProvider: StubTokenProvider(),
+            billingClient: StubBillingClient { _ in throw GCPAPIError.notFound("unused") },
+            computeClient: StubComputeClient { _ in throw GCPAPIError.notFound("unused") },
+            updater: updater,
+            currentVersionProvider: { "0.1.0" },
+            discoveredProfilesProvider: { [] }
+        )
+        await store.checkForUpdates(manual: true)
+        let install = Task { await store.installAvailableUpdate() }
+        while await !updater.installStarted {
+            await Task.yield()
+        }
+
+        await store.checkForUpdates(manual: true)
+        XCTAssertEqual(store.updateState, .installing(makeRelease()))
+
+        await updater.finishInstall(throwing: AppUpdaterError.checksumMismatch)
+        await install.value
+        XCTAssertEqual(store.updateState, .failed(AppUpdaterError.checksumMismatch.localizedDescription))
+    }
+    func testInvalidRequestFailsInsteadOfShowingStaleData() async throws {
+        let (defaults, suite) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let profile = makeGCloudProfile()
+        let profileStore = ProfileStore(userDefaults: defaults)
+        profileStore.saveSettings(ProfileSettings(bigQueryTable: "proj-1.billing.export_v1"), for: profile.id)
+        let calls = CallCounter()
+        let billingClient = StubBillingClient { month in
+            if calls.next() == 1 {
+                return makeBillingSnapshot(month)
+            }
+            throw GCPAPIError.invalidRequest("Invalid GCP project ID")
+        }
+        let store = MonitorStore(
+            profileStore: profileStore,
+            keychain: StubKeychain(),
+            tokenProvider: StubTokenProvider(),
+            billingClient: billingClient,
+            computeClient: makeEmptyComputeClient(),
+            discoveredProfilesProvider: { [profile] }
+        )
+
+        await store.refreshNow()
+        await store.refreshNow()
+
+        XCTAssertEqual(store.currentMonthBilling, .failed(errorMessage: "Invalid GCP project ID", reauthCommand: nil))
+    }
+    func testReturningToCurrentMonthShowsLatestCurrentData() async throws {
+        let (defaults, suite) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let currentMonth = YearMonth.current()
+        let previousMonth = currentMonth.previous()
+        let profile = makeGCloudProfile()
+        let profileStore = ProfileStore(userDefaults: defaults)
+        profileStore.saveSettings(ProfileSettings(bigQueryTable: "proj-1.billing.export_v1"), for: profile.id)
+        let billingClient = StubBillingClient { month in
+            makeBillingSnapshot(month, total: month == currentMonth ? 14.32 : 9.50)
+        }
+        let store = MonitorStore(
+            profileStore: profileStore,
+            keychain: StubKeychain(),
+            tokenProvider: StubTokenProvider(),
+            billingClient: billingClient,
+            computeClient: makeEmptyComputeClient(),
+            discoveredProfilesProvider: { [profile] }
+        )
+
+        await store.refreshNow()
+        await store.selectMonth(previousMonth)
+        await billingClient.setHandler { month in
+            makeBillingSnapshot(month, total: month == currentMonth ? 20.00 : 9.50)
+        }
+        await store.refreshNow()
+
+        guard case .loaded(let past) = store.popoverBilling else {
+            return XCTFail("Expected past month billing, got \(store.popoverBilling)")
+        }
+        XCTAssertEqual(past.month, previousMonth)
+        XCTAssertEqual(past.totalNetCost, 9.50, accuracy: 0.001)
+
+        await store.selectMonth(currentMonth)
+
+        guard case .loaded(let current) = store.popoverBilling else {
+            return XCTFail("Expected current month billing, got \(store.popoverBilling)")
+        }
+        XCTAssertEqual(current.totalNetCost, 20.00, accuracy: 0.001)
+        XCTAssertEqual(store.menuBarTitle, "$20.00")
+    }
+    func testMonthRolloverKeepsPopoverOnLiveMonth() async throws {
+        let (defaults, suite) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let november = try XCTUnwrap(YearMonth(isoString: "2026-11"))
+        let december = try XCTUnwrap(YearMonth(isoString: "2026-12"))
+        let clock = MonthClock(november)
+        let profile = makeGCloudProfile()
+        let profileStore = ProfileStore(userDefaults: defaults)
+        profileStore.saveSettings(ProfileSettings(bigQueryTable: "proj-1.billing.export_v1"), for: profile.id)
+        let store = MonitorStore(
+            profileStore: profileStore,
+            keychain: StubKeychain(),
+            tokenProvider: StubTokenProvider(),
+            billingClient: StubBillingClient { month in makeBillingSnapshot(month) },
+            computeClient: makeEmptyComputeClient(),
+            discoveredProfilesProvider: { [profile] },
+            currentMonthProvider: { clock.month }
+        )
+        await store.refreshNow()
+
+        clock.month = december
+
+        XCTAssertEqual(store.selectedMonth, december)
+        guard case .loaded = store.popoverBilling else {
+            return XCTFail("Expected the popover to keep showing live billing after rollover, got \(store.popoverBilling)")
+        }
+    }
+    func testUpdateCheckInFlightWhenInstallStartsKeepsInstallingState() async throws {
+        let (defaults, suite) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let updater = StubUpdater(release: makeRelease())
+        let store = MonitorStore(
+            profileStore: ProfileStore(userDefaults: defaults),
+            keychain: StubKeychain(),
+            tokenProvider: StubTokenProvider(),
+            billingClient: StubBillingClient { _ in throw GCPAPIError.notFound("unused") },
+            computeClient: StubComputeClient { _ in throw GCPAPIError.notFound("unused") },
+            updater: updater,
+            currentVersionProvider: { "0.1.0" },
+            discoveredProfilesProvider: { [] }
+        )
+        await store.checkForUpdates(manual: true)
+        await updater.setHoldChecks(true)
+        let backgroundCheck = Task { await store.checkForUpdates(manual: false) }
+        while await updater.heldCheckCount < 1 {
+            await Task.yield()
+        }
+
+        let install = Task { await store.installAvailableUpdate() }
+        while await !updater.installStarted {
+            await Task.yield()
+        }
+        await updater.releaseHeldChecks()
+        await backgroundCheck.value
+
+        XCTAssertEqual(store.updateState, .installing(makeRelease()))
+
+        await updater.finishInstall(throwing: AppUpdaterError.checksumMismatch)
+        await install.value
+    }
+}
+
+private final class CallCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+
+    func next() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        count += 1
+        return count
+    }
+}
+
+private func makeBillingSnapshot(_ month: YearMonth, total: Double = 5.0) -> BillingSnapshot {
+    BillingSnapshot(
+        month: month,
+        currency: "USD",
+        totalNetCost: total,
+        projects: [],
+        services: [],
+        fetchedAt: Date()
+    )
+}
+
+private final class MonthClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current: YearMonth
+
+    init(_ month: YearMonth) {
+        current = month
+    }
+
+    var month: YearMonth {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return current
+        }
+        set {
+            lock.lock()
+            current = newValue
+            lock.unlock()
         }
     }
 }
