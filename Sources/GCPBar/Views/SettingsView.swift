@@ -10,13 +10,7 @@ struct SettingsView: View {
     let onBack: () -> Void
     let onModalPresentationChanged: (Bool) -> Void
 
-    @State private var bigQueryTable = ""
-    @State private var bigQueryQueryProjectID = ""
-    @State private var creditGrantMode: CreditGrantMode = .monthly
-    @State private var creditGrantAmountString = ""
-    @State private var creditGrantStartDate = ""
-    @State private var vmNamePrefix = ""
-    @State private var hourlyRateString = "0.059"
+    @State private var draft = ProfileSettingsDraft(ProfileSettings())
     @State private var bigQueryRefreshMinutes = 15
     @State private var computeRefreshMinutes = 5
     @State private var customGCloudPath = ""
@@ -152,13 +146,13 @@ struct SettingsView: View {
                 sectionHeader("BigQuery Billing Export", systemImage: "tablecells.fill")
 
                 labeledField("Table") {
-                    TextField("project.dataset.table", text: $bigQueryTable)
+                    TextField("project.dataset.table", text: $draft.bigQueryTable)
                         .textFieldStyle(.roundedBorder)
                         .controlSize(.small)
                 }
 
                 labeledField("Query Project ID (optional)") {
-                    TextField("Defaults to profile project", text: $bigQueryQueryProjectID)
+                    TextField("Defaults to profile project", text: $draft.bigQueryQueryProjectID)
                         .textFieldStyle(.roundedBorder)
                         .controlSize(.small)
                 }
@@ -168,7 +162,7 @@ struct SettingsView: View {
             VStack(alignment: .leading, spacing: 8) {
                 sectionHeader("Credits Tracker (optional)", systemImage: "giftcard.fill")
 
-                Picker("Credit Type", selection: $creditGrantMode) {
+                Picker("Credit Type", selection: $draft.creditGrantMode) {
                     ForEach(CreditGrantMode.allCases, id: \.self) { mode in
                         Text(mode.rawValue).tag(mode)
                     }
@@ -178,32 +172,32 @@ struct SettingsView: View {
                 .controlSize(.small)
 
                 labeledField(
-                    creditGrantMode == .monthly
+                    draft.creditGrantMode == .monthly
                         ? "Monthly Allowance (USD)"
                         : "Starting Credit Grant (USD)"
                 ) {
                     HStack(spacing: 6) {
                         TextField(
-                            creditGrantMode == .monthly ? "e.g. 10 or 100" : "e.g. 300",
-                            text: $creditGrantAmountString
+                            draft.creditGrantMode == .monthly ? "e.g. 10 or 100" : "e.g. 300",
+                            text: $draft.creditGrantAmount
                         )
                         .textFieldStyle(.roundedBorder)
                         .controlSize(.small)
 
-                        if creditGrantMode == .monthly {
-                            Button("$10") { creditGrantAmountString = "10.00" }
+                        if draft.creditGrantMode == .monthly {
+                            Button("$10") { draft.creditGrantAmount = "10.00" }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
-                            Button("$100") { creditGrantAmountString = "100.00" }
+                            Button("$100") { draft.creditGrantAmount = "100.00" }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
                         }
                     }
                 }
 
-                if creditGrantMode == .oneTime {
+                if draft.creditGrantMode == .oneTime {
                     labeledField("Grant Start Date") {
-                        TextField("YYYY-MM-DD", text: $creditGrantStartDate)
+                        TextField("YYYY-MM-DD", text: $draft.creditGrantStartDate)
                             .textFieldStyle(.roundedBorder)
                             .controlSize(.small)
                     }
@@ -215,13 +209,13 @@ struct SettingsView: View {
                 sectionHeader("Compute Engine Estimator", systemImage: "cpu.fill")
 
                 labeledField("VM Name Prefix (blank = all VMs)") {
-                    TextField("e.g. ghr-", text: $vmNamePrefix)
+                    TextField("e.g. ghr-", text: $draft.vmNamePrefix)
                         .textFieldStyle(.roundedBorder)
                         .controlSize(.small)
                 }
 
                 labeledField("Estimated Hourly Rate (USD)") {
-                    TextField("0.059", text: $hourlyRateString)
+                    TextField("0.059", text: $draft.hourlyRate)
                         .textFieldStyle(.roundedBorder)
                         .controlSize(.small)
                 }
@@ -405,14 +399,7 @@ struct SettingsView: View {
     }
 
     private func syncFromStore() {
-        let profileSettings = store.activeProfileSettings
-        bigQueryTable = profileSettings.bigQueryTable ?? ""
-        bigQueryQueryProjectID = profileSettings.bigQueryQueryProjectID ?? ""
-        creditGrantMode = profileSettings.creditGrantMode
-        creditGrantAmountString = profileSettings.creditGrantAmount.map { String(format: "%.2f", $0) } ?? ""
-        creditGrantStartDate = profileSettings.creditGrantStartDate ?? ""
-        vmNamePrefix = profileSettings.vmNamePrefix
-        hourlyRateString = String(format: "%.3f", profileSettings.estimatedHourlyRateUSD)
+        draft = ProfileSettingsDraft(store.activeProfileSettings)
 
         let global = store.globalSettings
         bigQueryRefreshMinutes = global.bigQueryRefreshMinutes
@@ -440,60 +427,14 @@ struct SettingsView: View {
     }
 
     private func saveProfileSettings() {
-        let trimmedTable = bigQueryTable.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedTable.isEmpty {
-            do {
-                _ = try BigQueryTableReference(rawValue: trimmedTable)
-            } catch {
-                errorMessage = "Invalid BigQuery table format. Use project.dataset.table."
-                statusMessage = nil
-                return
-            }
-        }
-
-        guard let rate = Double(hourlyRateString.trimmingCharacters(in: .whitespacesAndNewlines)), rate >= 0 else {
-            errorMessage = "Hourly rate must be a non-negative number."
+        let settings: ProfileSettings
+        do {
+            settings = try draft.applying(to: store.activeProfileSettings)
+        } catch {
+            errorMessage = error.errorDescription
             statusMessage = nil
             return
         }
-
-        let trimmedGrantAmount = creditGrantAmountString.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedGrantStart = creditGrantStartDate.trimmingCharacters(in: .whitespacesAndNewlines)
-        var parsedGrantAmount: Double?
-        var parsedGrantStart: String?
-
-        if !trimmedGrantAmount.isEmpty || (creditGrantMode == .oneTime && !trimmedGrantStart.isEmpty) {
-            guard let amount = Double(trimmedGrantAmount), amount > 0 else {
-                errorMessage = "Credit allowance must be a positive number."
-                statusMessage = nil
-                return
-            }
-            switch creditGrantMode {
-            case .monthly:
-                parsedGrantAmount = amount
-                parsedGrantStart = nil
-            case .oneTime:
-                do {
-                    let validated = try CreditGrantConfig(mode: .oneTime, amount: amount, startDate: trimmedGrantStart)
-                    parsedGrantAmount = validated.amount
-                    parsedGrantStart = validated.startDate
-                } catch {
-                    errorMessage = "Grant start date must be a valid YYYY-MM-DD date."
-                    statusMessage = nil
-                    return
-                }
-            }
-        }
-
-        let trimmedQueryProject = bigQueryQueryProjectID.trimmingCharacters(in: .whitespacesAndNewlines)
-        var settings = store.activeProfileSettings
-        settings.bigQueryTable = trimmedTable.isEmpty ? nil : trimmedTable
-        settings.bigQueryQueryProjectID = trimmedQueryProject.isEmpty ? nil : trimmedQueryProject
-        settings.creditGrantMode = creditGrantMode
-        settings.creditGrantAmount = parsedGrantAmount
-        settings.creditGrantStartDate = parsedGrantStart
-        settings.vmNamePrefix = vmNamePrefix.trimmingCharacters(in: .whitespacesAndNewlines)
-        settings.estimatedHourlyRateUSD = rate
 
         errorMessage = nil
         statusMessage = "Saved."
