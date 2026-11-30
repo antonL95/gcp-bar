@@ -16,8 +16,16 @@ public protocol ProcessRunning: Sendable {
     func run(executableURL: URL, arguments: [String]) async throws -> ProcessOutput
 }
 
+public enum ProcessRunnerError: Error, Equatable, Sendable {
+    case timedOut(seconds: TimeInterval)
+}
+
 public struct FoundationProcessRunner: ProcessRunning {
-    public init() {}
+    private let timeout: TimeInterval
+
+    public init(timeout: TimeInterval = 30) {
+        self.timeout = timeout
+    }
 
     public static func augmentedEnvironment(
         base: [String: String] = ProcessInfo.processInfo.environment,
@@ -45,7 +53,9 @@ public struct FoundationProcessRunner: ProcessRunning {
     }
 
     public func run(executableURL: URL, arguments: [String]) async throws -> ProcessOutput {
-        try await withCheckedThrowingContinuation { continuation in
+        let timeout = self.timeout
+        return try await withCheckedThrowingContinuation { continuation in
+            let resumer = ResumeOnce(continuation)
             let process = Process()
             process.executableURL = executableURL
             process.arguments = arguments
@@ -62,11 +72,13 @@ public struct FoundationProcessRunner: ProcessRunning {
                 let errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
                 let stdout = String(data: outData, encoding: .utf8) ?? ""
                 let stderr = String(data: errData, encoding: .utf8) ?? ""
-                continuation.resume(
-                    returning: ProcessOutput(
-                        exitCode: finished.terminationStatus,
-                        stdout: stdout,
-                        stderr: stderr
+                resumer.resume(
+                    with: .success(
+                        ProcessOutput(
+                            exitCode: finished.terminationStatus,
+                            stdout: stdout,
+                            stderr: stderr
+                        )
                     )
                 )
             }
@@ -74,9 +86,36 @@ public struct FoundationProcessRunner: ProcessRunning {
             do {
                 try process.run()
             } catch {
-                continuation.resume(throwing: error)
+                resumer.resume(with: .failure(error))
+                return
+            }
+
+            DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
+                if resumer.resume(with: .failure(ProcessRunnerError.timedOut(seconds: timeout))) {
+                    process.terminate()
+                }
             }
         }
+    }
+}
+
+private final class ResumeOnce: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<ProcessOutput, Error>?
+
+    init(_ continuation: CheckedContinuation<ProcessOutput, Error>) {
+        self.continuation = continuation
+    }
+
+    @discardableResult
+    func resume(with result: Result<ProcessOutput, Error>) -> Bool {
+        lock.lock()
+        let pending = continuation
+        continuation = nil
+        lock.unlock()
+        guard let pending else { return false }
+        pending.resume(with: result)
+        return true
     }
 }
 
@@ -107,7 +146,12 @@ public actor CompositeTokenProvider: AccessTokenProviding {
     private let gcloudProvider: GCloudTokenProvider
     private let serviceAccountProvider: ServiceAccountTokenProvider
     private let nowProvider: @Sendable () -> Date
-    private var cache: [AuthMode: AccessToken] = [:]
+    private enum CacheEntry {
+        case ready(AccessToken)
+        case refreshing(id: UUID, task: Task<AccessToken, Error>)
+    }
+
+    private var cache: [AuthMode: CacheEntry] = [:]
 
     public init(
         gcloudProvider: GCloudTokenProvider,
@@ -121,21 +165,41 @@ public actor CompositeTokenProvider: AccessTokenProviding {
 
     public func accessToken(for authMode: AuthMode) async throws -> String {
         let now = nowProvider()
-        if let cached = cache[authMode], cached.expiresAt.timeIntervalSince(now) > 60 {
-            return cached.value
+        switch cache[authMode] {
+        case .ready(let token) where token.expiresAt.timeIntervalSince(now) > 60:
+            return token.value
+        case .refreshing(_, let task):
+            return try await task.value.value
+        case .ready, .none:
+            break
         }
 
-        let minted: AccessToken
-        switch authMode {
-        case .gcloud(let configurationName):
-            let tokenValue = try await gcloudProvider.accessToken(forConfiguration: configurationName)
-            minted = AccessToken(value: tokenValue, expiresAt: now.addingTimeInterval(300))
-        case .serviceAccount(let keychainAccount, _):
-            minted = try await serviceAccountProvider.mintToken(keychainAccount: keychainAccount, now: now)
+        let id = UUID()
+        let gcloudProvider = self.gcloudProvider
+        let serviceAccountProvider = self.serviceAccountProvider
+        let task = Task<AccessToken, Error> {
+            switch authMode {
+            case .gcloud(let configurationName):
+                let tokenValue = try await gcloudProvider.accessToken(forConfiguration: configurationName)
+                return AccessToken(value: tokenValue, expiresAt: now.addingTimeInterval(300))
+            case .serviceAccount(let keychainAccount, _):
+                return try await serviceAccountProvider.mintToken(keychainAccount: keychainAccount, now: now)
+            }
         }
+        cache[authMode] = .refreshing(id: id, task: task)
 
-        cache[authMode] = minted
-        return minted.value
+        do {
+            let minted = try await task.value
+            if case .refreshing(let currentID, _) = cache[authMode], currentID == id {
+                cache[authMode] = .ready(minted)
+            }
+            return minted.value
+        } catch {
+            if case .refreshing(let currentID, _) = cache[authMode], currentID == id {
+                cache.removeValue(forKey: authMode)
+            }
+            throw error
+        }
     }
 
     public func invalidate(for authMode: AuthMode) async {
