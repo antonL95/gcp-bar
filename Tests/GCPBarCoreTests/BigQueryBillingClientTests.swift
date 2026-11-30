@@ -607,7 +607,7 @@ final class BigQueryBillingClientTests: XCTestCase {
             )
             XCTFail("Expected invalid project ID error")
         } catch let error as GCPAPIError {
-            guard case .httpStatus(0, _) = error else {
+            guard case .invalidRequest = error else {
                 XCTFail("Unexpected error: \(error)")
                 return
             }

@@ -643,6 +643,8 @@ public final class MonitorStore: ObservableObject {
                 return .failed(errorMessage: "Permission denied (403): \(detail)", reauthCommand: nil)
             case .notFound(let detail):
                 return .failed(errorMessage: "Not found (404): \(detail)", reauthCommand: nil)
+            case .invalidRequest(let detail):
+                return .failed(errorMessage: detail, reauthCommand: nil)
             case .httpStatus(let code, let detail):
                 if let previous {
                     return .stale(previous, errorMessage: "HTTP \(code): \(detail)")

@@ -489,7 +489,7 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
         accessToken: String
     ) async throws -> [BigQueryQueryResponse.Row] {
         guard let url = URL(string: "https://bigquery.googleapis.com/bigquery/v2/projects/\(encodedProject)/queries") else {
-            throw GCPAPIError.httpStatus(0, "Invalid BigQuery project ID")
+            throw GCPAPIError.invalidRequest("Invalid BigQuery project ID")
         }
 
         let payload: [String: Any] = [
@@ -561,7 +561,7 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
         guard var components = URLComponents(
             string: "https://bigquery.googleapis.com/bigquery/v2/projects/\(encodedProject)/queries/\(encodedJobID)"
         ) else {
-            throw GCPAPIError.httpStatus(0, "Invalid BigQuery job URL")
+            throw GCPAPIError.invalidRequest("Invalid BigQuery job URL")
         }
 
         var queryItems: [URLQueryItem] = [URLQueryItem(name: "timeoutMs", value: "30000")]
@@ -574,7 +574,7 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
         components.queryItems = queryItems
 
         guard let url = components.url else {
-            throw GCPAPIError.httpStatus(0, "Invalid BigQuery job URL")
+            throw GCPAPIError.invalidRequest("Invalid BigQuery job URL")
         }
 
         var request = URLRequest(url: url)
@@ -600,11 +600,11 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
         guard !trimmed.isEmpty,
               !trimmed.contains(".."),
               trimmed.range(of: pattern, options: .regularExpression) != nil else {
-            throw GCPAPIError.httpStatus(0, "Invalid GCP project ID")
+            throw GCPAPIError.invalidRequest("Invalid GCP project ID")
         }
         let allowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))
         guard let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: allowed) else {
-            throw GCPAPIError.httpStatus(0, "Invalid GCP project ID")
+            throw GCPAPIError.invalidRequest("Invalid GCP project ID")
         }
         return encoded
     }

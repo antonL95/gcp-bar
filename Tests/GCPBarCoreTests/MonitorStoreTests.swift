@@ -645,6 +645,33 @@ final class MonitorStoreTests: XCTestCase {
         await install.value
         XCTAssertEqual(store.updateState, .failed(AppUpdaterError.checksumMismatch.localizedDescription))
     }
+    func testInvalidRequestFailsInsteadOfShowingStaleData() async throws {
+        let (defaults, suite) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let profile = makeGCloudProfile()
+        let profileStore = ProfileStore(userDefaults: defaults)
+        profileStore.saveSettings(ProfileSettings(bigQueryTable: "proj-1.billing.export_v1"), for: profile.id)
+        let calls = CallCounter()
+        let billingClient = StubBillingClient { month in
+            if calls.next() == 1 {
+                return makeBillingSnapshot(month)
+            }
+            throw GCPAPIError.invalidRequest("Invalid GCP project ID")
+        }
+        let store = MonitorStore(
+            profileStore: profileStore,
+            keychain: StubKeychain(),
+            tokenProvider: StubTokenProvider(),
+            billingClient: billingClient,
+            computeClient: makeEmptyComputeClient(),
+            discoveredProfilesProvider: { [profile] }
+        )
+
+        await store.refreshNow()
+        await store.refreshNow()
+
+        XCTAssertEqual(store.currentMonthBilling, .failed(errorMessage: "Invalid GCP project ID", reauthCommand: nil))
+    }
 }
 
 private final class CallCounter: @unchecked Sendable {

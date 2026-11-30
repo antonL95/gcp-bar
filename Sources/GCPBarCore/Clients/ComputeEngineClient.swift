@@ -196,7 +196,7 @@ public struct ComputeEngineClient: ComputeEngineFetching {
             guard var components = URLComponents(
                 string: "https://compute.googleapis.com/compute/v1/projects/\(encodedProject)/aggregated/instances"
             ) else {
-                throw GCPAPIError.httpStatus(0, "Invalid Compute Engine URL")
+                throw GCPAPIError.invalidRequest("Invalid Compute Engine URL")
             }
             var queryItems = [URLQueryItem(name: "filter", value: "status=RUNNING")]
             if let pageToken {
@@ -205,7 +205,7 @@ public struct ComputeEngineClient: ComputeEngineFetching {
             components.queryItems = queryItems
 
             guard let url = components.url else {
-                throw GCPAPIError.httpStatus(0, "Invalid Compute Engine URL")
+                throw GCPAPIError.invalidRequest("Invalid Compute Engine URL")
             }
 
             var request = URLRequest(url: url)
@@ -261,7 +261,7 @@ public struct ComputeEngineClient: ComputeEngineFetching {
             guard var components = URLComponents(
                 string: "https://compute.googleapis.com/compute/v1/projects/\(encodedProject)/aggregated/operations"
             ) else {
-                throw GCPAPIError.httpStatus(0, "Invalid Compute Engine URL")
+                throw GCPAPIError.invalidRequest("Invalid Compute Engine URL")
             }
             var queryItems = [URLQueryItem(name: "filter", value: filter)]
             if let pageToken {
@@ -270,7 +270,7 @@ public struct ComputeEngineClient: ComputeEngineFetching {
             components.queryItems = queryItems
 
             guard let url = components.url else {
-                throw GCPAPIError.httpStatus(0, "Invalid Compute Engine URL")
+                throw GCPAPIError.invalidRequest("Invalid Compute Engine URL")
             }
 
             var request = URLRequest(url: url)
@@ -300,11 +300,11 @@ public struct ComputeEngineClient: ComputeEngineFetching {
         guard !trimmed.isEmpty,
               !trimmed.contains(".."),
               trimmed.range(of: pattern, options: .regularExpression) != nil else {
-            throw GCPAPIError.httpStatus(0, "Invalid GCP project ID")
+            throw GCPAPIError.invalidRequest("Invalid GCP project ID")
         }
         let allowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))
         guard let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: allowed) else {
-            throw GCPAPIError.httpStatus(0, "Invalid GCP project ID")
+            throw GCPAPIError.invalidRequest("Invalid GCP project ID")
         }
         return encoded
     }
