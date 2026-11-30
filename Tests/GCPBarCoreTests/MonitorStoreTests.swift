@@ -90,12 +90,34 @@ private actor StubUpdater: AppUpdating {
     private(set) var installStarted = false
     private var installContinuation: CheckedContinuation<Void, Error>?
 
+    private var holdChecks = false
+    private(set) var heldCheckCount = 0
+    private var checkContinuations: [CheckedContinuation<Void, Never>] = []
+
     init(release: ReleaseInfo) {
         self.release = release
     }
 
     func checkForUpdates(currentVersion: String) async throws -> ReleaseInfo? {
-        release
+        if holdChecks {
+            heldCheckCount += 1
+            await withCheckedContinuation { continuation in
+                checkContinuations.append(continuation)
+            }
+        }
+        return release
+    }
+
+    func setHoldChecks(_ hold: Bool) {
+        holdChecks = hold
+    }
+
+    func releaseHeldChecks() {
+        let pending = checkContinuations
+        checkContinuations.removeAll()
+        for continuation in pending {
+            continuation.resume()
+        }
     }
 
     func downloadAndInstall(release: ReleaseInfo, targetAppURL: URL) async throws {
@@ -739,6 +761,39 @@ final class MonitorStoreTests: XCTestCase {
         guard case .loaded = store.popoverBilling else {
             return XCTFail("Expected the popover to keep showing live billing after rollover, got \(store.popoverBilling)")
         }
+    }
+    func testUpdateCheckInFlightWhenInstallStartsKeepsInstallingState() async throws {
+        let (defaults, suite) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let updater = StubUpdater(release: makeRelease())
+        let store = MonitorStore(
+            profileStore: ProfileStore(userDefaults: defaults),
+            keychain: StubKeychain(),
+            tokenProvider: StubTokenProvider(),
+            billingClient: StubBillingClient { _ in throw GCPAPIError.notFound("unused") },
+            computeClient: StubComputeClient { _ in throw GCPAPIError.notFound("unused") },
+            updater: updater,
+            currentVersionProvider: { "0.1.0" },
+            discoveredProfilesProvider: { [] }
+        )
+        await store.checkForUpdates(manual: true)
+        await updater.setHoldChecks(true)
+        let backgroundCheck = Task { await store.checkForUpdates(manual: false) }
+        while await updater.heldCheckCount < 1 {
+            await Task.yield()
+        }
+
+        let install = Task { await store.installAvailableUpdate() }
+        while await !updater.installStarted {
+            await Task.yield()
+        }
+        await updater.releaseHeldChecks()
+        await backgroundCheck.value
+
+        XCTAssertEqual(store.updateState, .installing(makeRelease()))
+
+        await updater.finishInstall(throwing: AppUpdaterError.checksumMismatch)
+        await install.value
     }
 }
 

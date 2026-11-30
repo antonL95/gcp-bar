@@ -311,7 +311,11 @@ public final class MonitorStore: ObservableObject {
         }
         let version = currentVersionProvider()
         do {
-            if let release = try await updater.checkForUpdates(currentVersion: version) {
+            let release = try await updater.checkForUpdates(currentVersion: version)
+            if case .installing = updateState {
+                return
+            }
+            if let release {
                 updateState = .available(release)
                 if !manual && globalSettings.automaticallyInstallUpdates {
                     await installAvailableUpdate()
@@ -320,6 +324,9 @@ public final class MonitorStore: ObservableObject {
                 updateState = .upToDate(currentVersion: version)
             }
         } catch {
+            if case .installing = updateState {
+                return
+            }
             if manual {
                 updateState = .failed(error.localizedDescription)
             }
