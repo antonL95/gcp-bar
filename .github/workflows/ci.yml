@@ -6,11 +6,19 @@ on:
   pull_request:
 
 jobs:
-  test-and-build:
-    runs-on: macos-15
+  test-and-package:
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
       - name: Run unit tests
         run: swift test
-      - name: Build release app bundle
-        run: ./scripts/bundle-app.sh
+      - name: Package universal DMG with ad hoc signing
+        env:
+          UNIVERSAL: "1"
+        run: ./scripts/package-dmg.sh v0.0.0-ci
+      - name: Check packaged app
+        run: |
+          ARCHS="$(lipo -archs dist/GCPBar.app/Contents/MacOS/GCPBar)"
+          [[ "${ARCHS}" == *arm64* && "${ARCHS}" == *x86_64* ]] || { echo "Unexpected architectures: ${ARCHS}"; exit 1; }
+          VERSION="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" dist/GCPBar.app/Contents/Info.plist)"
+          [[ "${VERSION}" == "0.0.0-ci" ]] || { echo "Unexpected version: ${VERSION}"; exit 1; }

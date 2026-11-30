@@ -60,10 +60,11 @@ jobs:
           APPLE_SIGN_IDENTITY: ${{ secrets.APPLE_SIGN_IDENTITY }}
           ASC_KEY_ID: ${{ secrets.APPLE_ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.APPLE_ASC_ISSUER_ID }}
+          INPUT_VERSION: ${{ github.event.inputs.version }}
         run: |
           VERSION="${GITHUB_REF_NAME}"
           if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
-            VERSION="${{ github.event.inputs.version }}"
+            VERSION="${INPUT_VERSION}"
           fi
           export SIGN_IDENTITY="${APPLE_SIGN_IDENTITY:--}"
           ./scripts/package-dmg.sh "${VERSION}"
