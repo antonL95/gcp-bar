@@ -191,7 +191,7 @@ struct PopoverView: View {
             }
             .modernCard(cornerRadius: 11)
 
-        case .downloading(let release), .installing(let release):
+        case .installing(let release):
             HStack(spacing: 8) {
                 ProgressView()
                     .controlSize(.small)

@@ -85,6 +85,43 @@ private actor StubComputeClient: ComputeEngineFetching {
     }
 }
 
+private actor StubUpdater: AppUpdating {
+    let release: ReleaseInfo
+    private(set) var installStarted = false
+    private var installContinuation: CheckedContinuation<Void, Error>?
+
+    init(release: ReleaseInfo) {
+        self.release = release
+    }
+
+    func checkForUpdates(currentVersion: String) async throws -> ReleaseInfo? {
+        release
+    }
+
+    func downloadAndInstall(release: ReleaseInfo, targetAppURL: URL) async throws {
+        installStarted = true
+        try await withCheckedThrowingContinuation { continuation in
+            installContinuation = continuation
+        }
+    }
+
+    func finishInstall(throwing error: Error) {
+        installContinuation?.resume(throwing: error)
+        installContinuation = nil
+    }
+}
+
+private func makeRelease() -> ReleaseInfo {
+    ReleaseInfo(
+        version: SemanticVersion("0.2.0")!,
+        tagName: "v0.2.0",
+        htmlURL: URL(string: "https://example.com/releases/v0.2.0")!,
+        dmgDownloadURL: URL(string: "https://example.com/GCPBar-v0.2.0.dmg"),
+        sha256DownloadURL: URL(string: "https://example.com/GCPBar-v0.2.0.dmg.sha256"),
+        releaseNotes: nil
+    )
+}
+
 private final class StubKeychain: KeychainStoring, @unchecked Sendable {
     private let lock = NSLock()
     private var items: [String: Data] = [:]
@@ -603,6 +640,33 @@ final class MonitorStoreTests: XCTestCase {
 
         XCTAssertTrue(profileStore.loadManualProfiles().isEmpty)
         XCTAssertEqual(profileStore.settings(for: id), ProfileSettings())
+    }
+    func testCheckingForUpdatesDuringInstallKeepsInstallingState() async throws {
+        let (defaults, suite) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let updater = StubUpdater(release: makeRelease())
+        let store = MonitorStore(
+            profileStore: ProfileStore(userDefaults: defaults),
+            keychain: StubKeychain(),
+            tokenProvider: StubTokenProvider(),
+            billingClient: StubBillingClient { _ in throw GCPAPIError.notFound("unused") },
+            computeClient: StubComputeClient { _ in throw GCPAPIError.notFound("unused") },
+            updater: updater,
+            currentVersionProvider: { "0.1.0" },
+            discoveredProfilesProvider: { [] }
+        )
+        await store.checkForUpdates(manual: true)
+        let install = Task { await store.installAvailableUpdate() }
+        while await !updater.installStarted {
+            await Task.yield()
+        }
+
+        await store.checkForUpdates(manual: true)
+        XCTAssertEqual(store.updateState, .installing(makeRelease()))
+
+        await updater.finishInstall(throwing: AppUpdaterError.checksumMismatch)
+        await install.value
+        XCTAssertEqual(store.updateState, .failed(AppUpdaterError.checksumMismatch.localizedDescription))
     }
 }
 

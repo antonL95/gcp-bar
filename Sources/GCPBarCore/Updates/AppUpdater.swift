@@ -62,9 +62,17 @@ public enum UpdateState: Equatable, Sendable {
     case checking
     case upToDate(currentVersion: String)
     case available(ReleaseInfo)
-    case downloading(ReleaseInfo)
     case installing(ReleaseInfo)
     case failed(String)
+
+    public var isBusy: Bool {
+        switch self {
+        case .checking, .installing:
+            return true
+        case .idle, .upToDate, .available, .failed:
+            return false
+        }
+    }
 }
 
 public enum AppUpdaterError: Error, LocalizedError, Sendable {

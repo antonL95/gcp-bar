@@ -319,6 +319,7 @@ struct SettingsView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+                .disabled(store.updateState.isBusy)
 
                 switch store.updateState {
                 case .idle:
@@ -335,7 +336,7 @@ struct SettingsView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
-                case .downloading, .installing:
+                case .installing:
                     HStack(spacing: 4) {
                         ProgressView().controlSize(.small)
                         Text("Installing...")

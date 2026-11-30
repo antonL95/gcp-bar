@@ -291,6 +291,9 @@ public final class MonitorStore: ObservableObject {
     }
 
     public func checkForUpdates(manual: Bool = false) async {
+        if case .installing = updateState {
+            return
+        }
         if manual {
             updateState = .checking
         }
@@ -316,9 +319,8 @@ public final class MonitorStore: ObservableObject {
             return
         }
         let appURL = Bundle.main.bundleURL
-        updateState = .downloading(release)
+        updateState = .installing(release)
         do {
-            updateState = .installing(release)
             try await updater.downloadAndInstall(release: release, targetAppURL: appURL)
             exit(0)
         } catch {
