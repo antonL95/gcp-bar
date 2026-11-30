@@ -39,7 +39,7 @@ public enum SectionState<Value: Equatable & Sendable>: Equatable, Sendable {
 public final class MonitorStore: ObservableObject {
     @Published public private(set) var profiles: [Profile] = []
     @Published public private(set) var activeProfileID: String?
-    @Published public private(set) var selectedMonth: YearMonth
+    @Published private var selectedPastMonth: YearMonth?
     @Published public var breakdownMode: BillingBreakdownMode = .byProject
     @Published public private(set) var currentMonthBilling: SectionState<BillingSnapshot> = .idle
     @Published public private(set) var currentMonthCompute: SectionState<ComputeSnapshot> = .idle
@@ -56,6 +56,7 @@ public final class MonitorStore: ObservableObject {
     private let updater: AppUpdating
     private let currentVersionProvider: @Sendable () -> String
     private let discoveredProfilesProvider: @Sendable () -> [Profile]
+    private let currentMonthProvider: @Sendable () -> YearMonth
     private var billingPollingTask: Task<Void, Never>?
     private var computePollingTask: Task<Void, Never>?
     private var updatePollingTask: Task<Void, Never>?
@@ -71,7 +72,8 @@ public final class MonitorStore: ObservableObject {
         computeClient: ComputeEngineFetching = ComputeEngineClient(),
         updater: AppUpdating = AppUpdater(),
         currentVersionProvider: @escaping @Sendable () -> String = { AppUpdater.currentAppVersion() },
-        discoveredProfilesProvider: @escaping @Sendable () -> [Profile] = { GCloudConfigDiscovery.discoverProfiles() }
+        discoveredProfilesProvider: @escaping @Sendable () -> [Profile] = { GCloudConfigDiscovery.discoverProfiles() },
+        currentMonthProvider: @escaping @Sendable () -> YearMonth = { YearMonth.current() }
     ) {
         self.profileStore = profileStore
         self.keychain = keychain
@@ -97,16 +99,20 @@ public final class MonitorStore: ObservableObject {
         self.billingClient = billingClient
         self.computeClient = computeClient
         self.discoveredProfilesProvider = discoveredProfilesProvider
-        self.selectedMonth = YearMonth.current()
+        self.currentMonthProvider = currentMonthProvider
         reloadProfiles()
     }
 
+    public var selectedMonth: YearMonth {
+        selectedPastMonth ?? currentMonthProvider()
+    }
+
     public var popoverBilling: SectionState<BillingSnapshot> {
-        selectedMonth == YearMonth.current() ? currentMonthBilling : pastMonthBilling
+        selectedPastMonth == nil ? currentMonthBilling : pastMonthBilling
     }
 
     public var popoverCompute: SectionState<ComputeSnapshot> {
-        selectedMonth == YearMonth.current() ? currentMonthCompute : pastMonthCompute
+        selectedPastMonth == nil ? currentMonthCompute : pastMonthCompute
     }
 
     public var activeProfile: Profile? {
@@ -182,14 +188,14 @@ public final class MonitorStore: ObservableObject {
 
     public func selectMonth(_ month: YearMonth) async {
         popoverGeneration &+= 1
-        let current = YearMonth.current()
-        selectedMonth = min(month, current)
-        if selectedMonth == current {
+        guard month < currentMonthProvider() else {
+            selectedPastMonth = nil
             if case .idle = currentMonthCompute {
                 await refreshNow()
             }
             return
         }
+        selectedPastMonth = month
         pastMonthBilling = .idle
         pastMonthCompute = .idle
         await refreshPastMonth()
@@ -287,7 +293,7 @@ public final class MonitorStore: ObservableObject {
 
     public func refreshNow() async {
         await refreshCurrentMonth(includeBilling: true, includeCompute: true)
-        if selectedMonth != YearMonth.current() {
+        if selectedPastMonth != nil {
             await refreshPastMonth()
         }
     }
@@ -395,7 +401,7 @@ public final class MonitorStore: ObservableObject {
         let generation = profileGeneration
         let settings = profileStore.settings(for: profile.id)
         let authMode = effectiveAuthMode(for: profile)
-        let current = YearMonth.current()
+        let current = currentMonthProvider()
 
         if includeBilling {
             currentMonthBilling = .loading(previous: currentMonthBilling.value)
@@ -447,7 +453,7 @@ public final class MonitorStore: ObservableObject {
         let mGen = popoverGeneration
         let settings = profileStore.settings(for: profile.id)
         let authMode = effectiveAuthMode(for: profile)
-        let targetMonth = selectedMonth
+        guard let targetMonth = selectedPastMonth else { return }
 
         pastMonthBilling = .loading(previous: pastMonthBilling.value)
         pastMonthCompute = .loading(previous: pastMonthCompute.value)
@@ -472,7 +478,7 @@ public final class MonitorStore: ObservableObject {
         guard profileGeneration == pGen,
               popoverGeneration == mGen,
               activeProfile?.id == profile.id,
-              selectedMonth == targetMonth else {
+              selectedPastMonth == targetMonth else {
             return
         }
         pastMonthBilling = nextBilling

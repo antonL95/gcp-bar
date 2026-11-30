@@ -713,6 +713,33 @@ final class MonitorStoreTests: XCTestCase {
         XCTAssertEqual(current.totalNetCost, 20.00, accuracy: 0.001)
         XCTAssertEqual(store.menuBarTitle, "$20.00")
     }
+    func testMonthRolloverKeepsPopoverOnLiveMonth() async throws {
+        let (defaults, suite) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let november = try XCTUnwrap(YearMonth(isoString: "2026-11"))
+        let december = try XCTUnwrap(YearMonth(isoString: "2026-12"))
+        let clock = MonthClock(november)
+        let profile = makeGCloudProfile()
+        let profileStore = ProfileStore(userDefaults: defaults)
+        profileStore.saveSettings(ProfileSettings(bigQueryTable: "proj-1.billing.export_v1"), for: profile.id)
+        let store = MonitorStore(
+            profileStore: profileStore,
+            keychain: StubKeychain(),
+            tokenProvider: StubTokenProvider(),
+            billingClient: StubBillingClient { month in makeBillingSnapshot(month) },
+            computeClient: makeEmptyComputeClient(),
+            discoveredProfilesProvider: { [profile] },
+            currentMonthProvider: { clock.month }
+        )
+        await store.refreshNow()
+
+        clock.month = december
+
+        XCTAssertEqual(store.selectedMonth, december)
+        guard case .loaded = store.popoverBilling else {
+            return XCTFail("Expected the popover to keep showing live billing after rollover, got \(store.popoverBilling)")
+        }
+    }
 }
 
 private final class CallCounter: @unchecked Sendable {
@@ -736,4 +763,26 @@ private func makeBillingSnapshot(_ month: YearMonth, total: Double = 5.0) -> Bil
         services: [],
         fetchedAt: Date()
     )
+}
+
+private final class MonthClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current: YearMonth
+
+    init(_ month: YearMonth) {
+        current = month
+    }
+
+    var month: YearMonth {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return current
+        }
+        set {
+            lock.lock()
+            current = newValue
+            lock.unlock()
+        }
+    }
 }
