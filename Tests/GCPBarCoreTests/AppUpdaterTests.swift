@@ -4,14 +4,57 @@ import XCTest
 
 private actor UpdaterStubHTTPClient: HTTPClient {
     var handler: @Sendable (URLRequest) throws -> HTTPResponse
+    private(set) var requestedURLs: [String] = []
 
     init(handler: @escaping @Sendable (URLRequest) throws -> HTTPResponse) {
         self.handler = handler
     }
 
     func send(_ request: URLRequest) async throws -> HTTPResponse {
-        try handler(request)
+        requestedURLs.append(request.url?.absoluteString ?? "")
+        return try handler(request)
     }
+}
+
+private actor RecordingProcessRunner: ProcessRunning {
+    private(set) var calls: [(executable: String, arguments: [String])] = []
+    private(set) var codesignArguments: [String]?
+
+    var callCount: Int { calls.count }
+
+    func run(executableURL: URL, arguments: [String]) async throws -> ProcessOutput {
+        calls.append((executableURL.path, arguments))
+        switch executableURL.lastPathComponent {
+        case "hdiutil":
+            if arguments.first == "attach",
+               let index = arguments.firstIndex(of: "-mountpoint"),
+               index + 1 < arguments.count {
+                let app = URL(fileURLWithPath: arguments[index + 1]).appendingPathComponent("GCPBar.app")
+                try FileManager.default.createDirectory(at: app, withIntermediateDirectories: true)
+            }
+            return ProcessOutput(exitCode: 0, stdout: "", stderr: "")
+        case "codesign":
+            codesignArguments = arguments
+            return ProcessOutput(exitCode: 1, stdout: "", stderr: "requirement not satisfied")
+        default:
+            return ProcessOutput(exitCode: 0, stdout: "", stderr: "")
+        }
+    }
+}
+
+private let releaseBase = "https://github.com/antonL95/gcp-bar/releases/download/v0.2.0"
+
+private func makeInstallableRelease() -> ReleaseInfo {
+    ReleaseInfo(
+        version: SemanticVersion("0.2.0")!,
+        tagName: "v0.2.0",
+        dmgURL: URL(string: "\(releaseBase)/GCPBar-v0.2.0.dmg")!,
+        sha256URL: URL(string: "\(releaseBase)/GCPBar-v0.2.0.dmg.sha256")!
+    )
+}
+
+private func makeTargetAppURL() -> URL {
+    URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("GCPBar.app")
 }
 
 final class AppUpdaterTests: XCTestCase {
@@ -57,11 +100,11 @@ final class AppUpdaterTests: XCTestCase {
         XCTAssertEqual(release.tagName, "v0.2.0")
         XCTAssertEqual(release.version, SemanticVersion("0.2.0"))
         XCTAssertEqual(
-            release.dmgDownloadURL?.absoluteString,
+            release.dmgURL.absoluteString,
             "https://github.com/antonL95/gcp-bar/releases/download/v0.2.0/GCPBar-v0.2.0.dmg"
         )
         XCTAssertEqual(
-            release.sha256DownloadURL?.absoluteString,
+            release.sha256URL.absoluteString,
             "https://github.com/antonL95/gcp-bar/releases/download/v0.2.0/GCPBar-v0.2.0.dmg.sha256"
         )
 
@@ -74,5 +117,89 @@ final class AppUpdaterTests: XCTestCase {
         let expected = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
         XCTAssertTrue(AppUpdater.verifySHA256(data: data, checksumText: "\(expected)  GCPBar-v0.2.0.dmg\n"))
         XCTAssertFalse(AppUpdater.verifySHA256(data: data, checksumText: "0000000000000000  GCPBar-v0.2.0.dmg\n"))
+    }
+
+    func testReleaseWithoutChecksumAssetIsNotOffered() async throws {
+        let releaseJSON = """
+        {
+          "tag_name": "v0.2.0",
+          "html_url": "https://github.com/antonL95/gcp-bar/releases/tag/v0.2.0",
+          "assets": [
+            {
+              "name": "GCPBar-v0.2.0.dmg",
+              "browser_download_url": "\(releaseBase)/GCPBar-v0.2.0.dmg"
+            }
+          ]
+        }
+        """
+        let updater = AppUpdater(httpClient: UpdaterStubHTTPClient { _ in
+            HTTPResponse(statusCode: 200, data: Data(releaseJSON.utf8))
+        })
+
+        let release = try await updater.checkForUpdates(currentVersion: "0.1.0")
+        XCTAssertNil(release)
+    }
+
+    func testInstallRefusesWhenRunningAppHasNoTeamIdentifier() async throws {
+        let http = UpdaterStubHTTPClient { _ in HTTPResponse(statusCode: 200, data: Data()) }
+        let runner = RecordingProcessRunner()
+        let updater = AppUpdater(httpClient: http, processRunner: runner, teamIdentifierProvider: { nil })
+
+        do {
+            try await updater.downloadAndInstall(release: makeInstallableRelease(), targetAppURL: makeTargetAppURL())
+            XCTFail("Expected unsignedRunningApp")
+        } catch AppUpdaterError.unsignedRunningApp {
+        }
+        let requested = await http.requestedURLs
+        let runs = await runner.callCount
+        XCTAssertTrue(requested.isEmpty)
+        XCTAssertEqual(runs, 0)
+    }
+
+    func testInstallFailsClosedWhenChecksumUnavailable() async throws {
+        let http = UpdaterStubHTTPClient { request in
+            if request.url?.absoluteString.hasSuffix(".sha256") == true {
+                return HTTPResponse(statusCode: 404, data: Data("Not Found".utf8))
+            }
+            return HTTPResponse(statusCode: 200, data: Data("dmg-bytes".utf8))
+        }
+        let runner = RecordingProcessRunner()
+        let updater = AppUpdater(httpClient: http, processRunner: runner, teamIdentifierProvider: { "ABCDE12345" })
+
+        do {
+            try await updater.downloadAndInstall(release: makeInstallableRelease(), targetAppURL: makeTargetAppURL())
+            XCTFail("Expected checksumUnavailable")
+        } catch AppUpdaterError.checksumUnavailable {
+        }
+        let requested = await http.requestedURLs
+        let runs = await runner.callCount
+        XCTAssertFalse(requested.contains { $0.hasSuffix(".dmg") })
+        XCTAssertEqual(runs, 0)
+    }
+
+    func testSignatureCheckPinsTeamIdentifier() async throws {
+        let dmgBytes = Data("dmg-bytes".utf8)
+        let checksum = SHA256.hash(data: dmgBytes).map { String(format: "%02x", $0) }.joined()
+        let http = UpdaterStubHTTPClient { request in
+            if request.url?.absoluteString.hasSuffix(".sha256") == true {
+                return HTTPResponse(statusCode: 200, data: Data("\(checksum)  GCPBar-v0.2.0.dmg\n".utf8))
+            }
+            return HTTPResponse(statusCode: 200, data: dmgBytes)
+        }
+        let runner = RecordingProcessRunner()
+        let updater = AppUpdater(httpClient: http, processRunner: runner, teamIdentifierProvider: { "ABCDE12345" })
+
+        do {
+            try await updater.downloadAndInstall(release: makeInstallableRelease(), targetAppURL: makeTargetAppURL())
+            XCTFail("Expected signatureVerificationFailed")
+        } catch AppUpdaterError.signatureVerificationFailed {
+        }
+        let captured = await runner.codesignArguments
+        let arguments = try XCTUnwrap(captured)
+        XCTAssertEqual(
+            Array(arguments.prefix(4)),
+            ["--verify", "--strict", "-R", "=anchor apple generic and certificate leaf[subject.OU] = \"ABCDE12345\""]
+        )
+        XCTAssertEqual(arguments.last.map { URL(fileURLWithPath: $0).lastPathComponent }, "GCPBar.app")
     }
 }

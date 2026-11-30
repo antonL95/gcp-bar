@@ -115,10 +115,8 @@ private func makeRelease() -> ReleaseInfo {
     ReleaseInfo(
         version: SemanticVersion("0.2.0")!,
         tagName: "v0.2.0",
-        htmlURL: URL(string: "https://example.com/releases/v0.2.0")!,
-        dmgDownloadURL: URL(string: "https://example.com/GCPBar-v0.2.0.dmg"),
-        sha256DownloadURL: URL(string: "https://example.com/GCPBar-v0.2.0.dmg.sha256"),
-        releaseNotes: nil
+        dmgURL: URL(string: "https://example.com/GCPBar-v0.2.0.dmg")!,
+        sha256URL: URL(string: "https://example.com/GCPBar-v0.2.0.dmg.sha256")!
     )
 }
 

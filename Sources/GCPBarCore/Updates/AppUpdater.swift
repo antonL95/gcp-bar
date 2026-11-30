@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import Security
 
 public struct SemanticVersion: Comparable, Hashable, Codable, Sendable, CustomStringConvertible {
     public let major: Int
@@ -35,25 +36,14 @@ public struct SemanticVersion: Comparable, Hashable, Codable, Sendable, CustomSt
 public struct ReleaseInfo: Equatable, Sendable {
     public let version: SemanticVersion
     public let tagName: String
-    public let htmlURL: URL
-    public let dmgDownloadURL: URL?
-    public let sha256DownloadURL: URL?
-    public let releaseNotes: String?
+    public let dmgURL: URL
+    public let sha256URL: URL
 
-    public init(
-        version: SemanticVersion,
-        tagName: String,
-        htmlURL: URL,
-        dmgDownloadURL: URL?,
-        sha256DownloadURL: URL?,
-        releaseNotes: String?
-    ) {
+    public init(version: SemanticVersion, tagName: String, dmgURL: URL, sha256URL: URL) {
         self.version = version
         self.tagName = tagName
-        self.htmlURL = htmlURL
-        self.dmgDownloadURL = dmgDownloadURL
-        self.sha256DownloadURL = sha256DownloadURL
-        self.releaseNotes = releaseNotes
+        self.dmgURL = dmgURL
+        self.sha256URL = sha256URL
     }
 }
 
@@ -79,6 +69,8 @@ public enum AppUpdaterError: Error, LocalizedError, Sendable {
     case invalidResponse
     case missingDMGAsset
     case checksumMismatch
+    case checksumUnavailable
+    case unsignedRunningApp
     case mountFailed(String)
     case appNotFoundInDMG
     case signatureVerificationFailed
@@ -92,6 +84,10 @@ public enum AppUpdaterError: Error, LocalizedError, Sendable {
             return "No DMG installer attached to this release."
         case .checksumMismatch:
             return "Downloaded DMG failed SHA-256 verification."
+        case .checksumUnavailable:
+            return "Could not download the update checksum."
+        case .unsignedRunningApp:
+            return "In-app updates require a signed GCPBar.app."
         case .mountFailed(let detail):
             return "Could not mount update DMG: \(detail)"
         case .appNotFoundInDMG:
@@ -112,13 +108,43 @@ public protocol AppUpdating: Sendable {
 public struct AppUpdater: AppUpdating {
     private let httpClient: HTTPClient
     private let repository: String
+    private let processRunner: ProcessRunning
+    private let teamIdentifierProvider: @Sendable () -> String?
 
     public init(
         httpClient: HTTPClient = URLSessionHTTPClient(),
-        repository: String = "antonL95/gcp-bar"
+        repository: String = "antonL95/gcp-bar",
+        processRunner: ProcessRunning = FoundationProcessRunner(),
+        teamIdentifierProvider: @escaping @Sendable () -> String? = { AppUpdater.runningTeamIdentifier() }
     ) {
         self.httpClient = httpClient
         self.repository = repository
+        self.processRunner = processRunner
+        self.teamIdentifierProvider = teamIdentifierProvider
+    }
+
+    public static func runningTeamIdentifier(bundleURL: URL = Bundle.main.bundleURL) -> String? {
+        var staticCode: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(bundleURL as CFURL, [], &staticCode) == errSecSuccess,
+              let staticCode else {
+            return nil
+        }
+        var information: CFDictionary?
+        guard SecCodeCopySigningInformation(
+            staticCode,
+            SecCSFlags(rawValue: kSecCSSigningInformation),
+            &information
+        ) == errSecSuccess,
+              let info = information as? [String: Any],
+              let team = info[kSecCodeInfoTeamIdentifier as String] as? String,
+              team.range(of: #"^[A-Z0-9]{10}$"#, options: .regularExpression) != nil else {
+            return nil
+        }
+        return team
+    }
+
+    static func signatureRequirement(teamIdentifier: String) -> String {
+        "anchor apple generic and certificate leaf[subject.OU] = \"\(teamIdentifier)\""
     }
 
     public static func currentAppVersion(bundle: Bundle = .main) -> String {
@@ -158,28 +184,27 @@ public struct AppUpdater: AppUpdating {
         }
 
         let decoded = try JSONDecoder().decode(GitHubReleaseResponse.self, from: response.data)
-        guard let latestVersion = SemanticVersion(decoded.tagName),
-              let htmlURL = URL(string: decoded.htmlURL) else {
+        guard let latestVersion = SemanticVersion(decoded.tagName) else {
             throw AppUpdaterError.invalidResponse
         }
         guard latestVersion > current else {
             return nil
         }
 
-        let dmgURL = decoded.assets
+        guard let dmgURL = decoded.assets
             .first(where: { $0.name.hasSuffix(".dmg") })
-            .flatMap { URL(string: $0.browserDownloadURL) }
-        let shaURL = decoded.assets
+            .flatMap({ URL(string: $0.browserDownloadURL) }),
+              let shaURL = decoded.assets
             .first(where: { $0.name.hasSuffix(".dmg.sha256") })
-            .flatMap { URL(string: $0.browserDownloadURL) }
+            .flatMap({ URL(string: $0.browserDownloadURL) }) else {
+            return nil
+        }
 
         return ReleaseInfo(
             version: latestVersion,
             tagName: decoded.tagName,
-            htmlURL: htmlURL,
-            dmgDownloadURL: dmgURL,
-            sha256DownloadURL: shaURL,
-            releaseNotes: decoded.body
+            dmgURL: dmgURL,
+            sha256URL: shaURL
         )
     }
 
@@ -187,27 +212,26 @@ public struct AppUpdater: AppUpdating {
         guard targetAppURL.pathExtension == "app" else {
             throw AppUpdaterError.notRunningFromAppBundle
         }
-        guard let dmgURL = release.dmgDownloadURL else {
-            throw AppUpdaterError.missingDMGAsset
+        guard let teamIdentifier = teamIdentifierProvider() else {
+            throw AppUpdaterError.unsignedRunningApp
         }
 
-        var dmgRequest = URLRequest(url: dmgURL)
+        var shaRequest = URLRequest(url: release.sha256URL)
+        shaRequest.httpMethod = "GET"
+        let shaResponse = try await httpClient.send(shaRequest)
+        guard (200...299).contains(shaResponse.statusCode),
+              let checksumText = String(data: shaResponse.data, encoding: .utf8) else {
+            throw AppUpdaterError.checksumUnavailable
+        }
+
+        var dmgRequest = URLRequest(url: release.dmgURL)
         dmgRequest.httpMethod = "GET"
         let dmgResponse = try await httpClient.send(dmgRequest)
         if let apiError = GCPAPIError.from(response: dmgResponse) {
             throw apiError
         }
-
-        if let shaURL = release.sha256DownloadURL {
-            var shaRequest = URLRequest(url: shaURL)
-            shaRequest.httpMethod = "GET"
-            let shaResponse = try await httpClient.send(shaRequest)
-            if (200...299).contains(shaResponse.statusCode),
-               let checksumText = String(data: shaResponse.data, encoding: .utf8) {
-                guard Self.verifySHA256(data: dmgResponse.data, checksumText: checksumText) else {
-                    throw AppUpdaterError.checksumMismatch
-                }
-            }
+        guard Self.verifySHA256(data: dmgResponse.data, checksumText: checksumText) else {
+            throw AppUpdaterError.checksumMismatch
         }
 
         let tempDir = FileManager.default.temporaryDirectory
@@ -219,7 +243,7 @@ public struct AppUpdater: AppUpdating {
         let mountPoint = tempDir.appendingPathComponent("mount", isDirectory: true)
         try FileManager.default.createDirectory(at: mountPoint, withIntermediateDirectories: true)
 
-        let runner = FoundationProcessRunner()
+        let runner = processRunner
         let attachResult = try await runner.run(
             executableURL: URL(fileURLWithPath: "/usr/bin/hdiutil"),
             arguments: ["attach", dmgFile.path, "-nobrowse", "-quiet", "-mountpoint", mountPoint.path]
@@ -239,7 +263,13 @@ public struct AppUpdater: AppUpdating {
 
         let verifyResult = try await runner.run(
             executableURL: URL(fileURLWithPath: "/usr/bin/codesign"),
-            arguments: ["--verify", "--strict", mountedApp.path]
+            arguments: [
+                "--verify",
+                "--strict",
+                "-R",
+                "=" + Self.signatureRequirement(teamIdentifier: teamIdentifier),
+                mountedApp.path
+            ]
         )
         guard verifyResult.exitCode == 0 else {
             _ = try? await runner.run(
@@ -292,14 +322,10 @@ public struct AppUpdater: AppUpdating {
             }
         }
         let tagName: String
-        let htmlURL: String
-        let body: String?
         let assets: [Asset]
 
         enum CodingKeys: String, CodingKey {
             case tagName = "tag_name"
-            case htmlURL = "html_url"
-            case body
             case assets
         }
     }
