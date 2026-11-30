@@ -56,7 +56,7 @@ struct PopoverView: View {
 
                         ComputeSectionView(
                             state: store.popoverCompute,
-                            liveRunningVMs: store.currentMonthCompute.value?.runningVMs ?? [],
+                            liveRunningVMs: store.currentMonthCompute.value?.runningVMs,
                             selectedMonth: store.selectedMonth
                         )
                     }
