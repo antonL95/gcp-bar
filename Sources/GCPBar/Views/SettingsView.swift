@@ -17,8 +17,7 @@ struct SettingsView: View {
     @State private var automaticallyCheckForUpdates = true
     @State private var automaticallyInstallUpdates = false
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
-    @State private var statusMessage: String?
-    @State private var errorMessage: String?
+    @State private var feedback: SettingsFeedback?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -49,8 +48,7 @@ struct SettingsView: View {
             syncFromStore()
         }
         .onChange(of: selectedTab) { _ in
-            statusMessage = nil
-            errorMessage = nil
+            feedback = nil
         }
     }
 
@@ -114,7 +112,7 @@ struct SettingsView: View {
                             Button("Remove Key") {
                                 Task {
                                     await store.detachServiceAccount(fromProfileID: active.id)
-                                    statusMessage = "Detached key (\(email))."
+                                    feedback = .success("Detached key (\(email)).")
                                 }
                             }
                             .buttonStyle(.bordered)
@@ -130,7 +128,7 @@ struct SettingsView: View {
                         Button("Delete", role: .destructive) {
                             Task {
                                 await store.removeServiceAccountProfile(active.id)
-                                statusMessage = "Removed profile."
+                                feedback = .success("Removed profile.")
                             }
                         }
                         .buttonStyle(.bordered)
@@ -280,9 +278,11 @@ struct SettingsView: View {
                         } else {
                             try SMAppService.mainApp.unregister()
                         }
-                        errorMessage = nil
+                        if case .failure = feedback {
+                            feedback = nil
+                        }
                     } catch {
-                        errorMessage = "Could not update Launch at Login: \(error.localizedDescription)"
+                        feedback = .failure("Could not update Launch at Login: \(error.localizedDescription)")
                         launchAtLogin = SMAppService.mainApp.status == .enabled
                     }
                 }
@@ -350,16 +350,19 @@ struct SettingsView: View {
 
     private var footerBar: some View {
         HStack(spacing: 8) {
-            if let errorMessage {
-                Text(errorMessage)
+            switch feedback {
+            case .failure(let message):
+                Text(message)
                     .font(.caption2)
                     .foregroundStyle(.red)
                     .lineLimit(2)
-            } else if let statusMessage {
-                Text(statusMessage)
+            case .success(let message):
+                Text(message)
                     .font(.caption2)
                     .foregroundStyle(.green)
                     .lineLimit(1)
+            case .none:
+                EmptyView()
             }
 
             Spacer()
@@ -408,8 +411,7 @@ struct SettingsView: View {
         automaticallyCheckForUpdates = global.automaticallyCheckForUpdates
         automaticallyInstallUpdates = global.automaticallyInstallUpdates
         launchAtLogin = SMAppService.mainApp.status == .enabled
-        statusMessage = nil
-        errorMessage = nil
+        feedback = nil
     }
 
     private func saveGeneralSettings() {
@@ -422,8 +424,7 @@ struct SettingsView: View {
             automaticallyInstallUpdates: automaticallyCheckForUpdates && automaticallyInstallUpdates
         )
         store.updateGlobalSettings(updated)
-        statusMessage = "General settings saved."
-        errorMessage = nil
+        feedback = .success("General settings saved.")
     }
 
     private func saveProfileSettings() {
@@ -431,13 +432,11 @@ struct SettingsView: View {
         do {
             settings = try draft.applying(to: store.activeProfileSettings)
         } catch {
-            errorMessage = error.errorDescription
-            statusMessage = nil
+            feedback = .failure(error.errorDescription ?? "Could not save settings.")
             return
         }
 
-        errorMessage = nil
-        statusMessage = "Saved."
+        feedback = .success("Saved.")
         Task {
             await store.updateActiveProfileSettings(settings)
         }
@@ -463,17 +462,19 @@ struct SettingsView: View {
             Task {
                 do {
                     try await store.importServiceAccountJSON(data: data, attachToProfileID: attachToProfileID)
-                    statusMessage = "Service Account key imported."
-                    errorMessage = nil
+                    feedback = .success("Service Account key imported.")
                     syncFromStore()
                 } catch {
-                    errorMessage = "Failed to import key: \(error.localizedDescription)"
-                    statusMessage = nil
+                    feedback = .failure("Failed to import key: \(error.localizedDescription)")
                 }
             }
         } catch {
-            errorMessage = "Could not read file: \(error.localizedDescription)"
-            statusMessage = nil
+            feedback = .failure("Could not read file: \(error.localizedDescription)")
         }
     }
+}
+
+private enum SettingsFeedback: Equatable {
+    case success(String)
+    case failure(String)
 }
