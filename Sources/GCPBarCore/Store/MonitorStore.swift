@@ -656,12 +656,13 @@ public final class MonitorStore: ObservableObject {
     }
 
     public static func formatCurrency(_ amount: Double, currency: String) -> String {
+        let normalized = (amount * 100).rounded(.toNearestOrEven) == 0 ? 0.0 : amount
         let formatter = NumberFormatter()
         formatter.numberStyle = .currency
         formatter.currencyCode = currency
         formatter.locale = Locale(identifier: "en_US")
         formatter.minimumFractionDigits = 2
         formatter.maximumFractionDigits = 2
-        return formatter.string(from: NSNumber(value: amount)) ?? String(format: "$%.2f", amount)
+        return formatter.string(from: NSNumber(value: normalized)) ?? String(format: "$%.2f", normalized)
     }
 }

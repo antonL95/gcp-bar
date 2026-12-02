@@ -795,6 +795,17 @@ final class MonitorStoreTests: XCTestCase {
         await updater.finishInstall(throwing: AppUpdaterError.checksumMismatch)
         await install.value
     }
+
+    func testFormatCurrencyAvoidsNegativeZero() {
+        XCTAssertEqual(MonitorStore.formatCurrency(-0.0, currency: "USD"), "$0.00")
+        XCTAssertEqual(MonitorStore.formatCurrency(-0.0, currency: "CZK"), "CZK\u{00A0}0.00")
+        XCTAssertEqual(MonitorStore.formatCurrency(-1e-12, currency: "CZK"), "CZK\u{00A0}0.00")
+        XCTAssertEqual(MonitorStore.formatCurrency(-0.0049, currency: "CZK"), "CZK\u{00A0}0.00")
+        XCTAssertEqual(MonitorStore.formatCurrency(-0.005, currency: "USD"), "$0.00")
+        XCTAssertEqual(MonitorStore.formatCurrency(-0.0051, currency: "USD"), "-$0.01")
+        XCTAssertEqual(MonitorStore.formatCurrency(-11.88, currency: "CZK"), "-CZK\u{00A0}11.88")
+        XCTAssertEqual(MonitorStore.formatCurrency(11.88, currency: "CZK"), "CZK\u{00A0}11.88")
+    }
 }
 
 private final class CallCounter: @unchecked Sendable {

@@ -125,7 +125,7 @@ struct BillingSectionView: View {
                     Text(MonitorStore.formatCurrency(snapshot.creditsTotal, currency: snapshot.currency))
                         .font(.caption.weight(.semibold))
                         .monospacedDigit()
-                        .foregroundStyle(snapshot.creditsTotal < 0 ? Color.green : Color.secondary)
+                        .foregroundStyle(snapshot.creditsTotal < -0.005 ? Color.green : Color.secondary)
                 }
 
                 if !snapshot.creditItems.isEmpty {
