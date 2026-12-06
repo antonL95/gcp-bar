@@ -27,6 +27,8 @@ struct PopoverView: View {
         .onAppear {
             if case .idle = store.currentMonthCompute {
                 Task { await store.refreshNow() }
+            } else if case .idle = store.antigravityUsage {
+                Task { await store.refreshAntigravityUsage() }
             }
         }
     }
@@ -41,10 +43,18 @@ struct PopoverView: View {
                 .padding(.horizontal, 14)
 
             if store.activeProfile == nil {
-                emptyProfilesState
-                    .modernCard()
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        AntigravitySectionView(state: store.antigravityUsage)
+
+                        emptyProfilesState
+                            .modernCard()
+                    }
                     .padding(.horizontal, 14)
-                Spacer(minLength: 0)
+                    .padding(.vertical, 2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView(.vertical, showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 10) {
@@ -53,6 +63,8 @@ struct PopoverView: View {
                             breakdownMode: $store.breakdownMode,
                             onOpenSettings: openSettings
                         )
+
+                        AntigravitySectionView(state: store.antigravityUsage)
 
                         ComputeSectionView(
                             state: store.popoverCompute,
@@ -265,7 +277,8 @@ struct PopoverView: View {
     private var lastUpdatedDate: Date? {
         let dates = [
             store.popoverBilling.value?.fetchedAt,
-            store.popoverCompute.value?.fetchedAt
+            store.popoverCompute.value?.fetchedAt,
+            store.antigravityUsage.value?.fetchedAt
         ].compactMap { $0 }
         return dates.max()
     }

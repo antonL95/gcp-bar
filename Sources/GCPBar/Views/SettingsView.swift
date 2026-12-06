@@ -13,7 +13,9 @@ struct SettingsView: View {
     @State private var draft = ProfileSettingsDraft(ProfileSettings())
     @State private var bigQueryRefreshMinutes = 15
     @State private var computeRefreshMinutes = 5
+    @State private var antigravityRefreshMinutes = 5
     @State private var customGCloudPath = ""
+    @State private var customAgyPath = ""
     @State private var automaticallyCheckForUpdates = true
     @State private var automaticallyInstallUpdates = false
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
@@ -256,6 +258,21 @@ struct SettingsView: View {
                 .monospacedDigit()
                 .controlSize(.small)
             }
+
+            HStack {
+                Text("Antigravity")
+                    .font(.caption)
+                Spacer()
+                Stepper(
+                    "\(antigravityRefreshMinutes) min",
+                    value: $antigravityRefreshMinutes,
+                    in: 1...60,
+                    step: 1
+                )
+                .font(.caption)
+                .monospacedDigit()
+                .controlSize(.small)
+            }
         }
         .modernCard()
 
@@ -264,6 +281,12 @@ struct SettingsView: View {
 
             labeledField("Custom gcloud Path (optional)") {
                 TextField("/opt/homebrew/bin/gcloud", text: $customGCloudPath)
+                    .textFieldStyle(.roundedBorder)
+                    .controlSize(.small)
+            }
+
+            labeledField("Custom agy Path (optional)") {
+                TextField("~/.local/bin/agy", text: $customAgyPath)
                     .textFieldStyle(.roundedBorder)
                     .controlSize(.small)
             }
@@ -407,7 +430,9 @@ struct SettingsView: View {
         let global = store.globalSettings
         bigQueryRefreshMinutes = global.bigQueryRefreshMinutes
         computeRefreshMinutes = global.computeRefreshMinutes
+        antigravityRefreshMinutes = global.antigravityRefreshMinutes
         customGCloudPath = global.customGCloudPath ?? ""
+        customAgyPath = global.customAgyPath ?? ""
         automaticallyCheckForUpdates = global.automaticallyCheckForUpdates
         automaticallyInstallUpdates = global.automaticallyInstallUpdates
         launchAtLogin = SMAppService.mainApp.status == .enabled
@@ -416,10 +441,13 @@ struct SettingsView: View {
 
     private func saveGeneralSettings() {
         let trimmedGCloud = customGCloudPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedAgy = customAgyPath.trimmingCharacters(in: .whitespacesAndNewlines)
         let updated = GlobalSettings(
             bigQueryRefreshMinutes: bigQueryRefreshMinutes,
             computeRefreshMinutes: computeRefreshMinutes,
+            antigravityRefreshMinutes: antigravityRefreshMinutes,
             customGCloudPath: trimmedGCloud.isEmpty ? nil : trimmedGCloud,
+            customAgyPath: trimmedAgy.isEmpty ? nil : trimmedAgy,
             automaticallyCheckForUpdates: automaticallyCheckForUpdates,
             automaticallyInstallUpdates: automaticallyCheckForUpdates && automaticallyInstallUpdates
         )
