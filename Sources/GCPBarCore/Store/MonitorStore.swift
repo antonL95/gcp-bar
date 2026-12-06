@@ -43,6 +43,7 @@ public final class MonitorStore: ObservableObject {
     @Published public var breakdownMode: BillingBreakdownMode = .byProject
     @Published public private(set) var currentMonthBilling: SectionState<BillingSnapshot> = .idle
     @Published public private(set) var currentMonthCompute: SectionState<ComputeSnapshot> = .idle
+    @Published public private(set) var antigravityUsage: SectionState<AntigravityUsageSnapshot> = .idle
     @Published private var pastMonthBilling: SectionState<BillingSnapshot> = .idle
     @Published private var pastMonthCompute: SectionState<ComputeSnapshot> = .idle
     @Published public private(set) var globalSettings: GlobalSettings
@@ -53,12 +54,14 @@ public final class MonitorStore: ObservableObject {
     private let tokenProvider: AccessTokenProviding
     private let billingClient: BigQueryBillingFetching
     private let computeClient: ComputeEngineFetching
+    private let antigravityClient: AntigravityUsageFetching
     private let updater: AppUpdating
     private let currentVersionProvider: @Sendable () -> String
     private let discoveredProfilesProvider: @Sendable () -> [Profile]
     private let currentMonthProvider: @Sendable () -> YearMonth
     private var billingPollingTask: Task<Void, Never>?
     private var computePollingTask: Task<Void, Never>?
+    private var antigravityPollingTask: Task<Void, Never>?
     private var updatePollingTask: Task<Void, Never>?
     private var profileGeneration: UInt64 = 0
     private var popoverGeneration: UInt64 = 0
@@ -70,6 +73,7 @@ public final class MonitorStore: ObservableObject {
         tokenProvider: AccessTokenProviding? = nil,
         billingClient: BigQueryBillingFetching = BigQueryBillingClient(),
         computeClient: ComputeEngineFetching = ComputeEngineClient(),
+        antigravityClient: AntigravityUsageFetching? = nil,
         updater: AppUpdating = AppUpdater(),
         currentVersionProvider: @escaping @Sendable () -> String = { AppUpdater.currentAppVersion() },
         discoveredProfilesProvider: @escaping @Sendable () -> [Profile] = { GCloudConfigDiscovery.discoverProfiles() },
@@ -81,10 +85,10 @@ public final class MonitorStore: ObservableObject {
         self.currentVersionProvider = currentVersionProvider
         let loadedGlobal = profileStore.loadGlobalSettings()
         self.globalSettings = loadedGlobal
+        let storeRef = profileStore
         if let tokenProvider {
             self.tokenProvider = tokenProvider
         } else {
-            let storeRef = profileStore
             let gcloudProvider = GCloudTokenProvider(
                 executablePathProvider: {
                     GCloudTokenProvider.resolveGCloudPath(customPath: storeRef.loadGlobalSettings().customGCloudPath)
@@ -98,6 +102,15 @@ public final class MonitorStore: ObservableObject {
         }
         self.billingClient = billingClient
         self.computeClient = computeClient
+        if let antigravityClient {
+            self.antigravityClient = antigravityClient
+        } else {
+            self.antigravityClient = AntigravityUsageClient(
+                executablePathProvider: {
+                    AntigravityUsageClient.resolveAgyPath(customPath: storeRef.loadGlobalSettings().customAgyPath)
+                }
+            )
+        }
         self.discoveredProfilesProvider = discoveredProfilesProvider
         self.currentMonthProvider = currentMonthProvider
         reloadProfiles()
@@ -129,26 +142,36 @@ public final class MonitorStore: ObservableObject {
         profileStore.settings(for: profile.id).authModeOverride ?? profile.authMode
     }
 
-    public var menuBarTitle: String {
-        guard activeProfile != nil else {
-            return "GCP"
-        }
-
-        let costLabel: String
+    private var isZeroNetSpend: Bool {
         if let billing = currentMonthBilling.value {
-            costLabel = Self.formatCurrency(billing.totalNetCost, currency: billing.currency)
+            return billing.totalNetCost <= 0.005
+        }
+        if let compute = currentMonthCompute.value {
+            return compute.estimatedCostUSD <= 0.005
+        }
+        return true
+    }
+
+    public var menuBarTitle: String {
+        let primaryLabel: String
+        if isZeroNetSpend, let agyLabel = antigravityUsage.value?.menuBarLabel {
+            primaryLabel = agyLabel
+        } else if activeProfile == nil {
+            return "GCP"
+        } else if let billing = currentMonthBilling.value {
+            primaryLabel = Self.formatCurrency(billing.totalNetCost, currency: billing.currency)
         } else if let compute = currentMonthCompute.value {
-            costLabel = "~\(Self.formatCurrency(compute.estimatedCostUSD, currency: "USD"))"
+            primaryLabel = "~\(Self.formatCurrency(compute.estimatedCostUSD, currency: "USD"))"
         } else {
-            costLabel = "GCP"
+            primaryLabel = "GCP"
         }
 
         let activeVMs = currentMonthCompute.value?.runningVMs.count ?? 0
         if activeVMs > 0 {
             let suffix = activeVMs == 1 ? "1 VM" : "\(activeVMs) VMs"
-            return "\(costLabel) · \(suffix)"
+            return "\(primaryLabel) · \(suffix)"
         }
-        return costLabel
+        return primaryLabel
     }
 
     public var menuBarNeedsAttention: Bool {
@@ -157,6 +180,7 @@ public final class MonitorStore: ObservableObject {
 
     public var isRefreshing: Bool {
         currentMonthBilling.isLoading || currentMonthCompute.isLoading ||
+            antigravityUsage.isLoading ||
             pastMonthBilling.isLoading || pastMonthCompute.isLoading
     }
 
@@ -292,9 +316,29 @@ public final class MonitorStore: ObservableObject {
     }
 
     public func refreshNow() async {
-        await refreshCurrentMonth(includeBilling: true, includeCompute: true)
+        async let currentRefresh: Void = refreshCurrentMonth(includeBilling: true, includeCompute: true)
+        async let antigravityRefresh: Void = refreshAntigravityUsage()
+        _ = await (currentRefresh, antigravityRefresh)
         if selectedPastMonth != nil {
             await refreshPastMonth()
+        }
+    }
+
+    public func refreshAntigravityUsage() async {
+        let previous = antigravityUsage.value
+        antigravityUsage = .loading(previous: previous)
+        do {
+            let snapshot = try await antigravityClient.fetchUsage(now: Date())
+            antigravityUsage = .loaded(snapshot)
+        } catch let error as AntigravityUsageError where error == .cliNotFound {
+            antigravityUsage = .unconfigured
+        } catch {
+            let message = error.localizedDescription
+            if let previous {
+                antigravityUsage = .stale(previous, errorMessage: message)
+            } else {
+                antigravityUsage = .failed(errorMessage: message, reauthCommand: nil)
+            }
         }
     }
 
@@ -351,6 +395,7 @@ public final class MonitorStore: ObservableObject {
         stopPolling()
         let bqInterval = max(1, globalSettings.bigQueryRefreshMinutes)
         let computeInterval = max(1, globalSettings.computeRefreshMinutes)
+        let antigravityInterval = max(1, globalSettings.antigravityRefreshMinutes)
 
         billingPollingTask = Task { [weak self] in
             while !Task.isCancelled {
@@ -365,6 +410,14 @@ public final class MonitorStore: ObservableObject {
                 try? await Task.sleep(nanoseconds: UInt64(computeInterval) * 60 * 1_000_000_000)
                 if Task.isCancelled { break }
                 await self?.refreshCurrentMonth(includeBilling: false, includeCompute: true)
+            }
+        }
+
+        antigravityPollingTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: UInt64(antigravityInterval) * 60 * 1_000_000_000)
+                if Task.isCancelled { break }
+                await self?.refreshAntigravityUsage()
             }
         }
 
@@ -385,14 +438,16 @@ public final class MonitorStore: ObservableObject {
     public func stopPolling() {
         billingPollingTask?.cancel()
         computePollingTask?.cancel()
+        antigravityPollingTask?.cancel()
         updatePollingTask?.cancel()
         billingPollingTask = nil
         computePollingTask = nil
+        antigravityPollingTask = nil
         updatePollingTask = nil
     }
 
     private func restartPolling() {
-        if billingPollingTask != nil || computePollingTask != nil {
+        if billingPollingTask != nil || computePollingTask != nil || antigravityPollingTask != nil {
             startPolling()
         }
     }

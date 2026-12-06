@@ -221,6 +221,7 @@ final class MonitorStoreTests: XCTestCase {
             tokenProvider: StubTokenProvider(),
             billingClient: billingClient,
             computeClient: computeClient,
+            antigravityClient: makeUnconfiguredAntigravityClient(),
             discoveredProfilesProvider: { [profile] }
         )
 
@@ -292,6 +293,7 @@ final class MonitorStoreTests: XCTestCase {
             tokenProvider: StubTokenProvider(),
             billingClient: billingClient,
             computeClient: computeClient,
+            antigravityClient: makeUnconfiguredAntigravityClient(),
             discoveredProfilesProvider: { [profile] }
         )
 
@@ -353,6 +355,7 @@ final class MonitorStoreTests: XCTestCase {
             tokenProvider: StubTokenProvider(),
             billingClient: billingClient,
             computeClient: computeClient,
+            antigravityClient: makeUnconfiguredAntigravityClient(),
             discoveredProfilesProvider: { [profile] }
         )
 
@@ -397,6 +400,7 @@ final class MonitorStoreTests: XCTestCase {
             tokenProvider: StubTokenProvider(result: .failure(AuthError.reauthRequired(configurationName: "personal"))),
             billingClient: StubBillingClient { _ in throw GCPAPIError.unauthorized },
             computeClient: StubComputeClient { _ in throw GCPAPIError.unauthorized },
+            antigravityClient: makeUnconfiguredAntigravityClient(),
             discoveredProfilesProvider: { [profile] }
         )
 
@@ -456,6 +460,7 @@ final class MonitorStoreTests: XCTestCase {
             tokenProvider: tokenProvider,
             billingClient: StubBillingClient { _ in throw GCPAPIError.unauthorized },
             computeClient: computeClient,
+            antigravityClient: makeUnconfiguredAntigravityClient(),
             discoveredProfilesProvider: { [profile] }
         )
 
@@ -514,6 +519,7 @@ final class MonitorStoreTests: XCTestCase {
             tokenProvider: StubTokenProvider(),
             billingClient: billingClient,
             computeClient: computeClient,
+            antigravityClient: makeUnconfiguredAntigravityClient(),
             discoveredProfilesProvider: { [profile] }
         )
 
@@ -563,6 +569,7 @@ final class MonitorStoreTests: XCTestCase {
             tokenProvider: StubTokenProvider(),
             billingClient: billingClient,
             computeClient: makeEmptyComputeClient(),
+            antigravityClient: makeUnconfiguredAntigravityClient(),
             discoveredProfilesProvider: { [profile] }
         )
 
@@ -598,6 +605,7 @@ final class MonitorStoreTests: XCTestCase {
             tokenProvider: StubTokenProvider(),
             billingClient: billingClient,
             computeClient: makeEmptyComputeClient(),
+            antigravityClient: makeUnconfiguredAntigravityClient(),
             discoveredProfilesProvider: { [profile] }
         )
 
@@ -632,6 +640,7 @@ final class MonitorStoreTests: XCTestCase {
             tokenProvider: StubTokenProvider(),
             billingClient: StubBillingClient { month in makeBillingSnapshot(month) },
             computeClient: makeEmptyComputeClient(),
+            antigravityClient: makeUnconfiguredAntigravityClient(),
             discoveredProfilesProvider: { [] }
         )
 
@@ -650,6 +659,7 @@ final class MonitorStoreTests: XCTestCase {
             tokenProvider: StubTokenProvider(),
             billingClient: StubBillingClient { _ in throw GCPAPIError.notFound("unused") },
             computeClient: StubComputeClient { _ in throw GCPAPIError.notFound("unused") },
+            antigravityClient: makeUnconfiguredAntigravityClient(),
             updater: updater,
             currentVersionProvider: { "0.1.0" },
             discoveredProfilesProvider: { [] }
@@ -686,6 +696,7 @@ final class MonitorStoreTests: XCTestCase {
             tokenProvider: StubTokenProvider(),
             billingClient: billingClient,
             computeClient: makeEmptyComputeClient(),
+            antigravityClient: makeUnconfiguredAntigravityClient(),
             discoveredProfilesProvider: { [profile] }
         )
 
@@ -711,6 +722,7 @@ final class MonitorStoreTests: XCTestCase {
             tokenProvider: StubTokenProvider(),
             billingClient: billingClient,
             computeClient: makeEmptyComputeClient(),
+            antigravityClient: makeUnconfiguredAntigravityClient(),
             discoveredProfilesProvider: { [profile] }
         )
 
@@ -750,6 +762,7 @@ final class MonitorStoreTests: XCTestCase {
             tokenProvider: StubTokenProvider(),
             billingClient: StubBillingClient { month in makeBillingSnapshot(month) },
             computeClient: makeEmptyComputeClient(),
+            antigravityClient: makeUnconfiguredAntigravityClient(),
             discoveredProfilesProvider: { [profile] },
             currentMonthProvider: { clock.month }
         )
@@ -772,6 +785,7 @@ final class MonitorStoreTests: XCTestCase {
             tokenProvider: StubTokenProvider(),
             billingClient: StubBillingClient { _ in throw GCPAPIError.notFound("unused") },
             computeClient: StubComputeClient { _ in throw GCPAPIError.notFound("unused") },
+            antigravityClient: makeUnconfiguredAntigravityClient(),
             updater: updater,
             currentVersionProvider: { "0.1.0" },
             discoveredProfilesProvider: { [] }
@@ -806,6 +820,252 @@ final class MonitorStoreTests: XCTestCase {
         XCTAssertEqual(MonitorStore.formatCurrency(-11.88, currency: "CZK"), "-CZK\u{00A0}11.88")
         XCTAssertEqual(MonitorStore.formatCurrency(11.88, currency: "CZK"), "CZK\u{00A0}11.88")
     }
+
+    func testMenuBarShowsAntigravityQuotaWhenNetSpendIsZeroIncludingCreditCoveredMonth() async throws {
+        let (defaults, suite) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let profile = makeGCloudProfile()
+        let profileStore = ProfileStore(userDefaults: defaults)
+        profileStore.saveSettings(
+            ProfileSettings(bigQueryTable: "proj-1.billing.export_v1"),
+            for: profile.id
+        )
+
+        let billingClient = StubBillingClient { month in
+            BillingSnapshot(
+                month: month,
+                currency: "USD",
+                grossCost: 42.50,
+                creditsTotal: -42.50,
+                totalNetCost: 0.0,
+                projects: [],
+                services: [],
+                fetchedAt: Date()
+            )
+        }
+        let computeClient = StubComputeClient { month in
+            ComputeSnapshot(
+                month: month,
+                runningVMs: [],
+                completedVMCount: 0,
+                completedMinutes: 0,
+                activeMinutes: 0,
+                hourlyRateUSD: 0.059,
+                fetchedAt: Date()
+            )
+        }
+        let antigravityClient = StubAntigravityClient { now in
+            makeAntigravitySnapshot(fiveHour: 0.79, weekly: 0.68, fetchedAt: now)
+        }
+
+        let store = MonitorStore(
+            profileStore: profileStore,
+            keychain: StubKeychain(),
+            tokenProvider: StubTokenProvider(),
+            billingClient: billingClient,
+            computeClient: computeClient,
+            antigravityClient: antigravityClient,
+            discoveredProfilesProvider: { [profile] }
+        )
+
+        await store.refreshNow()
+        XCTAssertEqual(store.menuBarTitle, "5h 79% · W 68%")
+
+        await computeClient.setHandler { month in
+            ComputeSnapshot(
+                month: month,
+                runningVMs: [
+                    RunningVM(id: "1", name: "vm-1", zone: "europe-west4-a", machineType: "c3d-standard-4", startedAt: Date())
+                ],
+                completedVMCount: 0,
+                completedMinutes: 0,
+                activeMinutes: 10,
+                hourlyRateUSD: 0.059,
+                fetchedAt: Date()
+            )
+        }
+        await store.refreshNow()
+        XCTAssertEqual(store.menuBarTitle, "5h 79% · W 68% · 1 VM")
+    }
+
+    func testMenuBarSwitchesToCurrencyWhenNetSpendExceedsZero() async throws {
+        let (defaults, suite) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let profile = makeGCloudProfile()
+        let profileStore = ProfileStore(userDefaults: defaults)
+        profileStore.saveSettings(
+            ProfileSettings(bigQueryTable: "proj-1.billing.export_v1"),
+            for: profile.id
+        )
+
+        let store = MonitorStore(
+            profileStore: profileStore,
+            keychain: StubKeychain(),
+            tokenProvider: StubTokenProvider(),
+            billingClient: StubBillingClient { month in makeBillingSnapshot(month, total: 0.01) },
+            computeClient: makeEmptyComputeClient(),
+            antigravityClient: StubAntigravityClient { now in
+                makeAntigravitySnapshot(fiveHour: 0.79, weekly: 0.68, fetchedAt: now)
+            },
+            discoveredProfilesProvider: { [profile] }
+        )
+
+        await store.refreshNow()
+        XCTAssertEqual(store.menuBarTitle, "$0.01")
+        if case .loaded = store.antigravityUsage {
+        } else {
+            XCTFail("Expected antigravityUsage to remain loaded for popover display")
+        }
+    }
+
+    func testMissingAgySetsUnconfiguredAndKeepsCurrencyMenuBar() async throws {
+        let (defaults, suite) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let profile = makeGCloudProfile()
+        let profileStore = ProfileStore(userDefaults: defaults)
+        profileStore.saveSettings(
+            ProfileSettings(bigQueryTable: "proj-1.billing.export_v1"),
+            for: profile.id
+        )
+
+        let store = MonitorStore(
+            profileStore: profileStore,
+            keychain: StubKeychain(),
+            tokenProvider: StubTokenProvider(),
+            billingClient: StubBillingClient { month in makeBillingSnapshot(month, total: 0.0) },
+            computeClient: makeEmptyComputeClient(),
+            antigravityClient: StubAntigravityClient { _ in throw AntigravityUsageError.cliNotFound },
+            discoveredProfilesProvider: { [profile] }
+        )
+
+        await store.refreshNow()
+        XCTAssertEqual(store.antigravityUsage, .unconfigured)
+        XCTAssertEqual(store.menuBarTitle, "$0.00")
+        XCTAssertFalse(store.menuBarNeedsAttention)
+    }
+
+    func testAntigravityTransientErrorPreservesStaleDataWithoutAttentionIcon() async throws {
+        let (defaults, suite) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let profile = makeGCloudProfile()
+        let profileStore = ProfileStore(userDefaults: defaults)
+        profileStore.saveSettings(
+            ProfileSettings(bigQueryTable: "proj-1.billing.export_v1"),
+            for: profile.id
+        )
+
+        let antigravityClient = StubAntigravityClient { now in
+            makeAntigravitySnapshot(fiveHour: 0.79, weekly: 0.68, fetchedAt: now)
+        }
+        let store = MonitorStore(
+            profileStore: profileStore,
+            keychain: StubKeychain(),
+            tokenProvider: StubTokenProvider(),
+            billingClient: StubBillingClient { month in makeBillingSnapshot(month, total: 0.0) },
+            computeClient: makeEmptyComputeClient(),
+            antigravityClient: antigravityClient,
+            discoveredProfilesProvider: { [profile] }
+        )
+
+        await store.refreshNow()
+        await antigravityClient.setHandler { _ in throw AntigravityUsageError.commandFailed("offline") }
+        await store.refreshNow()
+
+        if case .stale(let snapshot, let message) = store.antigravityUsage {
+            XCTAssertEqual(snapshot.menuBarLabel, "5h 79% · W 68%")
+            XCTAssertEqual(message, "offline")
+        } else {
+            XCTFail("Expected stale antigravityUsage, got \(store.antigravityUsage)")
+        }
+        XCTAssertFalse(store.menuBarNeedsAttention)
+        XCTAssertEqual(store.menuBarTitle, "5h 79% · W 68%")
+    }
+
+    func testAntigravityRefreshesEvenWithoutGCPProfiles() async throws {
+        let (defaults, suite) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = MonitorStore(
+            profileStore: ProfileStore(userDefaults: defaults),
+            keychain: StubKeychain(),
+            tokenProvider: StubTokenProvider(),
+            billingClient: StubBillingClient { month in makeBillingSnapshot(month) },
+            computeClient: makeEmptyComputeClient(),
+            antigravityClient: StubAntigravityClient { now in
+                makeAntigravitySnapshot(fiveHour: 0.79, weekly: 0.68, fetchedAt: now)
+            },
+            discoveredProfilesProvider: { [] }
+        )
+
+        await store.refreshNow()
+
+        if case .loaded = store.antigravityUsage {
+        } else {
+            XCTFail("Expected antigravityUsage to load even without GCP profiles")
+        }
+        XCTAssertEqual(store.menuBarTitle, "5h 79% · W 68%")
+    }
+}
+
+private actor StubAntigravityClient: AntigravityUsageFetching {
+    var handler: @Sendable (Date) throws -> AntigravityUsageSnapshot
+
+    init(handler: @escaping @Sendable (Date) throws -> AntigravityUsageSnapshot) {
+        self.handler = handler
+    }
+
+    func setHandler(_ newHandler: @escaping @Sendable (Date) throws -> AntigravityUsageSnapshot) {
+        handler = newHandler
+    }
+
+    func fetchUsage(now: Date) async throws -> AntigravityUsageSnapshot {
+        try handler(now)
+    }
+}
+
+private func makeUnconfiguredAntigravityClient() -> StubAntigravityClient {
+    StubAntigravityClient { _ in throw AntigravityUsageError.cliNotFound }
+}
+
+private func makeAntigravitySnapshot(
+    fiveHour: Double,
+    weekly: Double,
+    fetchedAt: Date
+) -> AntigravityUsageSnapshot {
+    AntigravityUsageSnapshot(
+        description: "Quota",
+        groups: [
+            AntigravityQuotaGroup(
+                name: "Gemini Models",
+                description: "Gemini 4 Neon",
+                buckets: [
+                    AntigravityQuotaBucket(
+                        id: "gemini-weekly",
+                        name: "Weekly Limit Remaining",
+                        description: "",
+                        window: .weekly,
+                        remainingFraction: weekly,
+                        resetTime: fetchedAt.addingTimeInterval(3600 * 24 * 6),
+                        isDisabled: false
+                    ),
+                    AntigravityQuotaBucket(
+                        id: "gemini-5h",
+                        name: "Five Hour Limit Remaining",
+                        description: "",
+                        window: .fiveHour,
+                        remainingFraction: fiveHour,
+                        resetTime: fetchedAt.addingTimeInterval(3600 * 2),
+                        isDisabled: false
+                    )
+                ]
+            )
+        ],
+        fetchedAt: fetchedAt
+    )
 }
 
 private final class CallCounter: @unchecked Sendable {

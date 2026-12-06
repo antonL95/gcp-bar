@@ -91,20 +91,26 @@ public struct ProfileSettings: Hashable, Codable, Sendable {
 public struct GlobalSettings: Hashable, Codable, Sendable {
     public var bigQueryRefreshMinutes: Int
     public var computeRefreshMinutes: Int
+    public var antigravityRefreshMinutes: Int
     public var customGCloudPath: String?
+    public var customAgyPath: String?
     public var automaticallyCheckForUpdates: Bool
     public var automaticallyInstallUpdates: Bool
 
     public init(
         bigQueryRefreshMinutes: Int = 15,
         computeRefreshMinutes: Int = 5,
+        antigravityRefreshMinutes: Int = 5,
         customGCloudPath: String? = nil,
+        customAgyPath: String? = nil,
         automaticallyCheckForUpdates: Bool = true,
         automaticallyInstallUpdates: Bool = false
     ) {
         self.bigQueryRefreshMinutes = bigQueryRefreshMinutes
         self.computeRefreshMinutes = computeRefreshMinutes
+        self.antigravityRefreshMinutes = antigravityRefreshMinutes
         self.customGCloudPath = customGCloudPath
+        self.customAgyPath = customAgyPath
         self.automaticallyCheckForUpdates = automaticallyCheckForUpdates
         self.automaticallyInstallUpdates = automaticallyInstallUpdates
     }
@@ -113,7 +119,9 @@ public struct GlobalSettings: Hashable, Codable, Sendable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         bigQueryRefreshMinutes = try container.decodeIfPresent(Int.self, forKey: .bigQueryRefreshMinutes) ?? 15
         computeRefreshMinutes = try container.decodeIfPresent(Int.self, forKey: .computeRefreshMinutes) ?? 5
+        antigravityRefreshMinutes = try container.decodeIfPresent(Int.self, forKey: .antigravityRefreshMinutes) ?? 5
         customGCloudPath = try container.decodeIfPresent(String.self, forKey: .customGCloudPath)
+        customAgyPath = try container.decodeIfPresent(String.self, forKey: .customAgyPath)
         automaticallyCheckForUpdates = try container.decodeIfPresent(Bool.self, forKey: .automaticallyCheckForUpdates) ?? true
         automaticallyInstallUpdates = try container.decodeIfPresent(Bool.self, forKey: .automaticallyInstallUpdates) ?? false
     }

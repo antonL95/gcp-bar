@@ -133,4 +133,24 @@ final class ProfileStoreTests: XCTestCase {
         XCTAssertNil(ProfileSettings(creditGrantMode: .monthly, creditGrantAmount: nil).creditGrant)
         XCTAssertEqual(ProfileSettings(creditGrantMode: .monthly, creditGrantAmount: 10).creditGrant, .monthly(amount: 10))
     }
+
+    func testGlobalSettingsDecodesLegacyPayloadWithAntigravityDefaults() throws {
+        let legacy = Data(#"{"bigQueryRefreshMinutes":20,"computeRefreshMinutes":3}"#.utf8)
+        let decoded = try JSONDecoder().decode(GlobalSettings.self, from: legacy)
+
+        XCTAssertEqual(decoded.bigQueryRefreshMinutes, 20)
+        XCTAssertEqual(decoded.computeRefreshMinutes, 3)
+        XCTAssertEqual(decoded.antigravityRefreshMinutes, 5)
+        XCTAssertNil(decoded.customAgyPath)
+
+        let custom = GlobalSettings(
+            bigQueryRefreshMinutes: 30,
+            computeRefreshMinutes: 10,
+            antigravityRefreshMinutes: 2,
+            customGCloudPath: "/opt/homebrew/bin/gcloud",
+            customAgyPath: "/Users/test/.local/bin/agy"
+        )
+        let encoded = try JSONEncoder().encode(custom)
+        XCTAssertEqual(try JSONDecoder().decode(GlobalSettings.self, from: encoded), custom)
+    }
 }
