@@ -4,7 +4,7 @@
 
 # GCP Bar
 
-**A lightweight, native macOS menu bar monitor for Google Cloud spending, credits, and Compute Engine usage.**
+**A lightweight, native macOS menu bar monitor for Google Cloud spending, credits, Compute Engine usage, and local Antigravity quota.**
 
 [![CI](https://github.com/antonL95/gcp-bar/actions/workflows/ci.yml/badge.svg)](https://github.com/antonL95/gcp-bar/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/antonL95/gcp-bar?display_name=tag)](https://github.com/antonL95/gcp-bar/releases/latest)
@@ -38,6 +38,7 @@ Built in pure Swift and SwiftUI with zero third party dependencies and a native 
 - **Automatic BigQuery discovery:** Scans your accessible BigQuery projects for `gcp_billing_export_v1_*` or `gcp_billing_export_resource_v1_*` tables automatically, so you do not have to copy and paste table names manually.
 - **Monthly and one time credits tracker:** Optionally track a monthly recurring credit allowance (such as `$10/mo` or `$100/mo` AI subscription credits) or a one time grant (such as a `$300` free trial) with a live progress bar.
 - **Live Compute Engine monitoring:** Works out of the box even before BigQuery Billing Export is enabled. Shows active VMs (machine type, zone, uptime), monthly VM minutes (with a 60 second minimum per VM and optional VM name prefix filter), and estimated Compute cost.
+- **Local Antigravity quota tracking:** Automatically reads local 5 hour and weekly quota from `agy usage --json` when the `agy` CLI is installed, showing all model groups with live reset countdowns in the popover. Whenever real money GCP spend is `$0.00` (including credit covered months), Gemini remaining quota appears in the menu bar and switches back to dollar spend as soon as real money billing starts. If `agy` is not installed, the section stays hidden.
 - **No periodic re login:** Supports both auto discovered `gcloud` CLI configurations and read only Service Account JSON keys imported securely into the macOS Keychain.
 - **Native macOS UX:** Left click the menu bar icon for the popover, right click for a native menu (Refresh, Settings, Billing Console, Quit), browse previous months while the menu bar stays pinned to the current UTC month, and enable Launch at Login.
 
@@ -107,11 +108,15 @@ GCP does not expose remaining promotional or AI subscription credit balances via
 2. Choose **Monthly** (for recurring AI subscription credits such as `$10/mo` or `$100/mo`) or **One-time** (for a multi month grant with a `YYYY-MM-DD` start date).
 3. Save. GCP Bar subtracts applied promotional credits from your allowance and shows what remains before real money billing starts.
 
+### 4. Optional Antigravity Quota
+
+If you use Antigravity locally, GCP Bar checks for the `agy` binary in `~/.local/bin/agy`, `/opt/homebrew/bin/agy`, and `/usr/local/bin/agy`. You can also set a custom `agy` path and refresh interval (default 5 minutes) under **Settings > General**. When `agy` is not installed, GCP Bar hides the Antigravity card and keeps standard GCP menu bar behavior.
+
 ## Privacy and Security
 
 - **Strictly read only:** GCP Bar never creates, modifies, stops, or deletes any GCP resource.
 - **No plaintext secrets:** Imported Service Account keys are stored in the macOS Keychain (`kSecAttrAccessibleAfterFirstUnlock`), never in `UserDefaults` or log files. OAuth access tokens stay in memory only.
-- **Zero telemetry:** GCP Bar connects only to Google Cloud APIs (`oauth2.googleapis.com`, `bigquery.googleapis.com`, and `compute.googleapis.com`).
+- **Zero telemetry:** GCP Bar connects only to Google Cloud APIs (`oauth2.googleapis.com`, `bigquery.googleapis.com`, and `compute.googleapis.com`) and, when installed, runs `agy usage --json` locally.
 
 ## License
 
