@@ -25,7 +25,7 @@ struct PopoverView: View {
             }
         }
         .onAppear {
-            if case .idle = store.currentMonthCompute {
+            if store.activeProfile != nil, case .idle = store.currentMonthCompute {
                 Task { await store.refreshNow() }
             } else if case .idle = store.antigravityUsage {
                 Task { await store.refreshAntigravityUsage() }

@@ -1009,6 +1009,138 @@ final class MonitorStoreTests: XCTestCase {
         }
         XCTAssertEqual(store.menuBarTitle, "5h 79% · W 68%")
     }
+
+    func testUpdatingCustomAgyPathTriggersImmediateAntigravityRefresh() async throws {
+        let (defaults, suite) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let client = StubAntigravityClient { _ in throw AntigravityUsageError.cliNotFound }
+        let store = MonitorStore(
+            profileStore: ProfileStore(userDefaults: defaults),
+            keychain: StubKeychain(),
+            tokenProvider: StubTokenProvider(),
+            billingClient: StubBillingClient { month in makeBillingSnapshot(month) },
+            computeClient: makeEmptyComputeClient(),
+            antigravityClient: client,
+            discoveredProfilesProvider: { [] }
+        )
+
+        await store.refreshAntigravityUsage()
+        XCTAssertEqual(store.antigravityUsage, .unconfigured)
+
+        await client.setHandler { now in
+            makeAntigravitySnapshot(fiveHour: 0.85, weekly: 0.72, fetchedAt: now)
+        }
+        var updated = store.globalSettings
+        updated.customAgyPath = "/custom/bin/agy"
+        store.updateGlobalSettings(updated)
+
+        for _ in 0..<20 {
+            if case .loaded = store.antigravityUsage {
+                break
+            }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        if case .loaded(let snapshot) = store.antigravityUsage {
+            XCTAssertEqual(snapshot.menuBarLabel, "5h 85% · W 72%")
+        } else {
+            XCTFail("Expected updating customAgyPath to trigger an immediate refresh, got \(store.antigravityUsage)")
+        }
+    }
+
+    func testOverlappingAntigravityRefreshIgnoresStaleCompletion() async throws {
+        let (defaults, suite) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let client = ControllableAntigravityClient()
+        let store = MonitorStore(
+            profileStore: ProfileStore(userDefaults: defaults),
+            keychain: StubKeychain(),
+            tokenProvider: StubTokenProvider(),
+            billingClient: StubBillingClient { month in makeBillingSnapshot(month) },
+            computeClient: makeEmptyComputeClient(),
+            antigravityClient: client,
+            discoveredProfilesProvider: { [] }
+        )
+
+        let firstRefresh = Task { await store.refreshAntigravityUsage() }
+        while await client.pendingCount < 1 {
+            await Task.yield()
+        }
+
+        let secondRefresh = Task { await store.refreshAntigravityUsage() }
+        while await client.pendingCount < 2 {
+            await Task.yield()
+        }
+
+        let newer = makeAntigravitySnapshot(fiveHour: 0.80, weekly: 0.70, fetchedAt: Date())
+        await client.resolve(index: 1, with: .success(newer))
+        await secondRefresh.value
+
+        await client.resolve(index: 0, with: .failure(AntigravityUsageError.commandFailed("timed out")))
+        await firstRefresh.value
+
+        if case .loaded(let snapshot) = store.antigravityUsage {
+            XCTAssertEqual(snapshot.menuBarLabel, "5h 80% · W 70%")
+        } else {
+            XCTFail("Expected newer Antigravity snapshot to survive older failed refresh, got \(store.antigravityUsage)")
+        }
+    }
+
+    func testRefreshingWhileUnconfiguredDoesNotFlashLoadingState() async throws {
+        let (defaults, suite) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let client = ControllableAntigravityClient()
+        let store = MonitorStore(
+            profileStore: ProfileStore(userDefaults: defaults),
+            keychain: StubKeychain(),
+            tokenProvider: StubTokenProvider(),
+            billingClient: StubBillingClient { month in makeBillingSnapshot(month) },
+            computeClient: makeEmptyComputeClient(),
+            antigravityClient: client,
+            discoveredProfilesProvider: { [] }
+        )
+
+        let first = Task { await store.refreshAntigravityUsage() }
+        while await client.pendingCount < 1 {
+            await Task.yield()
+        }
+        await client.resolve(index: 0, with: .failure(AntigravityUsageError.cliNotFound))
+        await first.value
+        XCTAssertEqual(store.antigravityUsage, .unconfigured)
+
+        let second = Task { await store.refreshAntigravityUsage() }
+        while await client.pendingCount < 2 {
+            await Task.yield()
+        }
+        XCTAssertEqual(store.antigravityUsage, .unconfigured)
+
+        await client.resolve(index: 1, with: .failure(AntigravityUsageError.cliNotFound))
+        await second.value
+        XCTAssertEqual(store.antigravityUsage, .unconfigured)
+    }
+}
+
+private actor ControllableAntigravityClient: AntigravityUsageFetching {
+    private var continuations: [CheckedContinuation<AntigravityUsageSnapshot, Error>?] = []
+
+    var pendingCount: Int {
+        continuations.count
+    }
+
+    func fetchUsage(now: Date) async throws -> AntigravityUsageSnapshot {
+        try await withCheckedThrowingContinuation { continuation in
+            continuations.append(continuation)
+        }
+    }
+
+    func resolve(index: Int, with result: Result<AntigravityUsageSnapshot, Error>) {
+        guard index < continuations.count, let continuation = continuations[index] else { return }
+        continuations[index] = nil
+        continuation.resume(with: result)
+    }
 }
 
 private actor StubAntigravityClient: AntigravityUsageFetching {

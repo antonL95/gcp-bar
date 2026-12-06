@@ -65,6 +65,7 @@ public final class MonitorStore: ObservableObject {
     private var updatePollingTask: Task<Void, Never>?
     private var profileGeneration: UInt64 = 0
     private var popoverGeneration: UInt64 = 0
+    private var antigravityGeneration: UInt64 = 0
     private var discoveredTablesByProfileID: [String: BigQueryTableReference] = [:]
 
     public init(
@@ -234,9 +235,13 @@ public final class MonitorStore: ObservableObject {
     }
 
     public func updateGlobalSettings(_ settings: GlobalSettings) {
+        let agyPathChanged = globalSettings.customAgyPath != settings.customAgyPath
         globalSettings = settings
         profileStore.saveGlobalSettings(settings)
         restartPolling()
+        if agyPathChanged {
+            Task { await refreshAntigravityUsage() }
+        }
     }
 
     public func importServiceAccountJSON(data: Data, attachToProfileID: String?) async throws {
@@ -325,14 +330,21 @@ public final class MonitorStore: ObservableObject {
     }
 
     public func refreshAntigravityUsage() async {
+        antigravityGeneration &+= 1
+        let generation = antigravityGeneration
         let previous = antigravityUsage.value
-        antigravityUsage = .loading(previous: previous)
+        if antigravityUsage != .unconfigured {
+            antigravityUsage = .loading(previous: previous)
+        }
         do {
             let snapshot = try await antigravityClient.fetchUsage(now: Date())
+            guard antigravityGeneration == generation else { return }
             antigravityUsage = .loaded(snapshot)
         } catch let error as AntigravityUsageError where error == .cliNotFound {
+            guard antigravityGeneration == generation else { return }
             antigravityUsage = .unconfigured
         } catch {
+            guard antigravityGeneration == generation else { return }
             let message = error.localizedDescription
             if let previous {
                 antigravityUsage = .stale(previous, errorMessage: message)
