@@ -25,7 +25,6 @@ struct ClaudeUsageClient: SubscriptionFetching {
         } catch {
             throw UsageFailure.commandFailed
         }
-        guard output.exitCode == 0 else { throw UsageFailure.commandFailed }
-        return try ClaudeUsageParser.parse(Data(output.stdout.utf8), now: now)
+        return try ClaudeUsageParser.parse(Data(output.stdout.utf8), now: now, exitCode: output.exitCode)
     }
 }

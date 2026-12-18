@@ -1,21 +1,23 @@
 import Foundation
 
 enum ClaudeUsageParser {
-    private struct Envelope: Decodable {
-        let local_command: String?
+    private struct TurnCount: Decodable {
         let num_turns: Int
-        let result: String?
     }
 
-    static func parse(_ data: Data, now: Date) throws -> SubscriptionUsage {
-        guard let envelope = try? JSONDecoder().decode(Envelope.self, from: data) else {
-            throw UsageFailure.invalidOutput
-        }
-        guard envelope.num_turns == 0 else { throw UsageFailure.unexpectedTurns }
-        guard envelope.local_command == "usage", let body = envelope.result else {
-            throw UsageFailure.invalidOutput
-        }
+    private struct Envelope: Decodable {
+        let local_command: String
+        let result: String
+    }
 
+    static func parse(_ data: Data, now: Date, exitCode: Int32 = 0) throws -> SubscriptionUsage {
+        let decoder = JSONDecoder()
+        let count = try? decoder.decode(TurnCount.self, from: data)
+        if let count, count.num_turns != 0 { throw UsageFailure.unexpectedTurns }
+        guard exitCode == 0 else { throw UsageFailure.commandFailed }
+        guard count != nil, let envelope = try? decoder.decode(Envelope.self, from: data),
+              envelope.local_command == "usage" else { throw UsageFailure.invalidOutput }
+        let body = envelope.result
         let pattern = try NSRegularExpression(
             pattern: #"^(Current session|Current week \(.+\))\s*:\s*([+-]?[0-9]+(?:\.[0-9]+)?)\s*%\s+used$"#
         )
