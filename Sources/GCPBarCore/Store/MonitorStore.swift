@@ -43,6 +43,8 @@ public final class MonitorStore: ObservableObject {
     @Published public var breakdownMode: BillingBreakdownMode = .byProject
     @Published public private(set) var currentMonthBilling: SectionState<BillingSnapshot> = .idle
     @Published public private(set) var currentMonthCompute: SectionState<ComputeSnapshot> = .idle
+    @Published public private(set) var claudeUsage: SectionState<SubscriptionUsage> = .idle
+    @Published public private(set) var codexUsage: SectionState<SubscriptionUsage> = .idle
     @Published public private(set) var antigravityUsage: SectionState<AntigravityUsageSnapshot> = .idle
     @Published private var pastMonthBilling: SectionState<BillingSnapshot> = .idle
     @Published private var pastMonthCompute: SectionState<ComputeSnapshot> = .idle
@@ -54,6 +56,10 @@ public final class MonitorStore: ObservableObject {
     private let tokenProvider: AccessTokenProviding
     private let billingClient: BigQueryBillingFetching
     private let computeClient: ComputeEngineFetching
+    private let claudeClient: any SubscriptionFetching
+    private var claudeGeneration: UInt64 = 0
+    private let codexClient: any SubscriptionFetching
+    private var codexGeneration: UInt64 = 0
     private let antigravityClient: AntigravityUsageFetching
     private let updater: AppUpdating
     private let currentVersionProvider: @Sendable () -> String
@@ -65,6 +71,7 @@ public final class MonitorStore: ObservableObject {
     private var updatePollingTask: Task<Void, Never>?
     private var profileGeneration: UInt64 = 0
     private var popoverGeneration: UInt64 = 0
+    private var claudeSuspended = false
     private var antigravityGeneration: UInt64 = 0
     private var discoveredTablesByProfileID: [String: BigQueryTableReference] = [:]
 
@@ -74,6 +81,8 @@ public final class MonitorStore: ObservableObject {
         tokenProvider: AccessTokenProviding? = nil,
         billingClient: BigQueryBillingFetching = BigQueryBillingClient(),
         computeClient: ComputeEngineFetching = ComputeEngineClient(),
+        claudeClient: (any SubscriptionFetching)? = nil,
+        codexClient: (any SubscriptionFetching)? = nil,
         antigravityClient: AntigravityUsageFetching? = nil,
         updater: AppUpdating = AppUpdater(),
         currentVersionProvider: @escaping @Sendable () -> String = { AppUpdater.currentAppVersion() },
@@ -103,6 +112,12 @@ public final class MonitorStore: ObservableObject {
         }
         self.billingClient = billingClient
         self.computeClient = computeClient
+        self.claudeClient = claudeClient ?? ClaudeUsageClient(executablePathProvider: {
+            UsagePath.resolve("claude", custom: storeRef.loadGlobalSettings().customClaudePath)
+        })
+        self.codexClient = codexClient ?? CodexUsageClient(executablePathProvider: {
+            UsagePath.resolve("codex", custom: storeRef.loadGlobalSettings().customCodexPath)
+        }, version: currentVersionProvider)
         if let antigravityClient {
             self.antigravityClient = antigravityClient
         } else {
@@ -181,7 +196,7 @@ public final class MonitorStore: ObservableObject {
 
     public var isRefreshing: Bool {
         currentMonthBilling.isLoading || currentMonthCompute.isLoading ||
-            antigravityUsage.isLoading ||
+            claudeUsage.isLoading || codexUsage.isLoading || antigravityUsage.isLoading ||
             pastMonthBilling.isLoading || pastMonthCompute.isLoading
     }
 
@@ -208,7 +223,7 @@ public final class MonitorStore: ObservableObject {
         currentMonthCompute = .idle
         pastMonthBilling = .idle
         pastMonthCompute = .idle
-        await refreshNow()
+        await refreshNow(manual: false)
     }
 
     public func selectMonth(_ month: YearMonth) async {
@@ -216,7 +231,7 @@ public final class MonitorStore: ObservableObject {
         guard month < currentMonthProvider() else {
             selectedPastMonth = nil
             if case .idle = currentMonthCompute {
-                await refreshNow()
+                await refreshNow(manual: false)
             }
             return
         }
@@ -231,7 +246,7 @@ public final class MonitorStore: ObservableObject {
         invalidateProfileContext(profile.id)
         profileStore.saveSettings(settings, for: profile.id)
         objectWillChange.send()
-        await refreshNow()
+        await refreshNow(manual: false)
     }
 
     public func updateGlobalSettings(_ settings: GlobalSettings) {
@@ -265,7 +280,7 @@ public final class MonitorStore: ObservableObject {
             profileStore.saveSettings(settings, for: attachToProfileID)
             invalidateProfileContext(attachToProfileID)
             objectWillChange.send()
-            await refreshNow()
+            await refreshNow(manual: false)
             return
         }
 
@@ -299,7 +314,7 @@ public final class MonitorStore: ObservableObject {
         profileStore.saveSettings(settings, for: profileID)
         invalidateProfileContext(profileID)
         objectWillChange.send()
-        await refreshNow()
+        await refreshNow(manual: false)
     }
 
     public func removeServiceAccountProfile(_ id: String) async {
@@ -317,16 +332,66 @@ public final class MonitorStore: ObservableObject {
         pastMonthBilling = .idle
         pastMonthCompute = .idle
         reloadProfiles()
-        await refreshNow()
+        await refreshNow(manual: false)
     }
 
-    public func refreshNow() async {
+    public func refreshNow(manual: Bool = true) async {
+        if manual { claudeSuspended = false }
+        async let claudeRefresh: Void = refreshClaudeUsage()
+        async let codexRefresh: Void = refreshCodexUsage()
         async let currentRefresh: Void = refreshCurrentMonth(includeBilling: true, includeCompute: true)
         async let antigravityRefresh: Void = refreshAntigravityUsage()
-        _ = await (currentRefresh, antigravityRefresh)
+        _ = await (currentRefresh, antigravityRefresh, claudeRefresh, codexRefresh)
         if selectedPastMonth != nil {
             await refreshPastMonth()
         }
+    }
+
+    private func subscriptionResult(_ client: any SubscriptionFetching) async -> Result<SubscriptionUsage, UsageFailure> {
+        do {
+            return .success(try await client.fetchUsage(now: Date()))
+        } catch {
+            return .failure(error as? UsageFailure ?? .commandFailed)
+        }
+    }
+
+    private func subscriptionState(
+        _ result: Result<SubscriptionUsage, UsageFailure>, previous: SubscriptionUsage?
+    ) -> SectionState<SubscriptionUsage> {
+        switch result {
+        case .success(let usage): return .loaded(usage)
+        case .failure(.cliNotFound): return .unconfigured
+        case .failure(let failure):
+            if let previous { return .stale(previous, errorMessage: failure.localizedDescription) }
+            return .failed(errorMessage: failure.localizedDescription, reauthCommand: nil)
+        }
+    }
+
+    public func refreshClaudeUsage() async {
+        guard !claudeSuspended else { return }
+        claudeGeneration &+= 1
+        let generation = claudeGeneration
+        let prior = claudeUsage
+        if prior != .unconfigured { claudeUsage = .loading(previous: prior.value) }
+        let result = await subscriptionResult(claudeClient)
+        if case .failure(.unexpectedTurns) = result {
+            claudeSuspended = true
+            claudeGeneration &+= 1
+            claudeUsage = subscriptionState(result, previous: claudeUsage.value)
+            return
+        }
+        guard generation == claudeGeneration else { return }
+        claudeUsage = Task.isCancelled ? prior : subscriptionState(result, previous: prior.value)
+    }
+
+    public func refreshCodexUsage() async {
+        codexGeneration &+= 1
+        let generation = codexGeneration
+        let prior = codexUsage
+        if prior != .unconfigured { codexUsage = .loading(previous: prior.value) }
+        let result = await subscriptionResult(codexClient)
+        guard generation == codexGeneration else { return }
+        codexUsage = Task.isCancelled ? prior : subscriptionState(result, previous: prior.value)
     }
 
     public func refreshAntigravityUsage() async {

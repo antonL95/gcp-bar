@@ -165,8 +165,101 @@ private final class StubKeychain: KeychainStoring, @unchecked Sendable {
     }
 }
 
+private struct FixedUsage: SubscriptionFetching {
+    let result: Result<SubscriptionUsage, UsageFailure>
+    init(_ result: Result<SubscriptionUsage, UsageFailure> = .failure(.cliNotFound)) {
+        self.result = result
+    }
+    func fetchUsage(now: Date) async throws -> SubscriptionUsage { try result.get() }
+}
+
+private actor PendingUsage: SubscriptionFetching {
+    private var calls: [CheckedContinuation<SubscriptionUsage, Error>] = []
+    func fetchUsage(now: Date) async throws -> SubscriptionUsage {
+        try await withCheckedThrowingContinuation { calls.append($0) }
+    }
+    func wait(_ count: Int) async throws {
+        for _ in 0..<2000 {
+            if calls.count >= count { return }
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        throw UsageFailure.timedOut
+    }
+    func finish(_ index: Int, _ result: Result<SubscriptionUsage, UsageFailure>) {
+        calls[index].resume(with: result.mapError { $0 as Error })
+    }
+}
+
 @MainActor
 final class MonitorStoreTests: XCTestCase {
+    private func quotaStore(_ defaults: UserDefaults, _ c: any SubscriptionFetching, _ x: any SubscriptionFetching) -> MonitorStore {
+        MonitorStore(profileStore: ProfileStore(userDefaults: defaults), keychain: StubKeychain(),
+                     tokenProvider: StubTokenProvider(), claudeClient: c, codexClient: x,
+                     antigravityClient: makeUnconfiguredAntigravityClient(), discoveredProfilesProvider: { [] })
+    }
+
+    func testNoProfileAndIndependentErrors() async throws {
+        let (d, key) = try makeDefaults()
+        defer { d.removePersistentDomain(forName: key) }
+        let store = quotaStore(d, FixedUsage(), FixedUsage(.failure(.unavailable)))
+        await store.refreshNow()
+        XCTAssertEqual(store.claudeUsage, .unconfigured)
+        XCTAssertTrue(store.codexUsage.isFailed)
+        XCTAssertFalse(store.menuBarNeedsAttention)
+    }
+
+    func testBothGenerationGuards() async throws {
+        for isC in [true, false] {
+            let (d, key) = try makeDefaults()
+            defer { d.removePersistentDomain(forName: key) }
+            let p = PendingUsage()
+            let store = isC ? quotaStore(d, p, FixedUsage()) : quotaStore(d, FixedUsage(), p)
+            let state = { @MainActor in isC ? store.claudeUsage : store.codexUsage }
+            let fresh = SubscriptionUsage([UsageWindow("Week", used: 20, weekly: true)], at: .now)
+            let first = Task { await store.refreshNow() }
+            try await p.wait(1)
+            XCTAssertTrue(store.isRefreshing)
+            let second = Task { await store.refreshNow() }
+            try await p.wait(2)
+            await p.finish(1, .success(fresh))
+            await second.value
+            await p.finish(0, .failure(.cliNotFound))
+            await first.value
+            XCTAssertEqual(state(), .loaded(fresh))
+            let third = Task { await store.refreshNow() }
+            try await p.wait(3)
+            XCTAssertEqual(state(), .loading(previous: fresh))
+            await p.finish(2, .failure(.timedOut))
+            await third.value
+            guard case .stale(let saved, _) = state() else { return XCTFail() }
+            XCTAssertEqual(saved, fresh)
+            XCTAssertFalse(store.menuBarNeedsAttention)
+            let fourth = Task { await store.refreshNow() }
+            try await p.wait(4)
+            await p.finish(3, .failure(.cliNotFound))
+            await fourth.value
+            let fifth = Task { await store.refreshNow() }
+            try await p.wait(5)
+            XCTAssertEqual(state(), .unconfigured)
+            await p.finish(4, .failure(.cliNotFound))
+            await fifth.value
+        }
+    }
+
+    func testUnexpectedTurnsSuspendUntilManualRefresh() async throws {
+        let (d, key) = try makeDefaults()
+        defer { d.removePersistentDomain(forName: key) }
+        let probe = TurnProbe()
+        let store = quotaStore(d, probe, FixedUsage())
+        await store.refreshNow()
+        XCTAssertTrue(store.claudeUsage.isFailed)
+        await store.refreshClaudeUsage()
+        let count = await probe.count
+        XCTAssertEqual(count, 1)
+        await store.refreshNow()
+        XCTAssertEqual(store.claudeUsage.value?.weeklyRemaining, 85)
+    }
+
     private func makeDefaults() throws -> (UserDefaults, String) {
         let suite = "com.gcpbar.monitor.tests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -221,6 +314,7 @@ final class MonitorStoreTests: XCTestCase {
             tokenProvider: StubTokenProvider(),
             billingClient: billingClient,
             computeClient: computeClient,
+            claudeClient: FixedUsage(), codexClient: FixedUsage(),
             antigravityClient: makeUnconfiguredAntigravityClient(),
             discoveredProfilesProvider: { [profile] }
         )
@@ -293,6 +387,7 @@ final class MonitorStoreTests: XCTestCase {
             tokenProvider: StubTokenProvider(),
             billingClient: billingClient,
             computeClient: computeClient,
+            claudeClient: FixedUsage(), codexClient: FixedUsage(),
             antigravityClient: makeUnconfiguredAntigravityClient(),
             discoveredProfilesProvider: { [profile] }
         )
@@ -355,6 +450,7 @@ final class MonitorStoreTests: XCTestCase {
             tokenProvider: StubTokenProvider(),
             billingClient: billingClient,
             computeClient: computeClient,
+            claudeClient: FixedUsage(), codexClient: FixedUsage(),
             antigravityClient: makeUnconfiguredAntigravityClient(),
             discoveredProfilesProvider: { [profile] }
         )
@@ -400,6 +496,7 @@ final class MonitorStoreTests: XCTestCase {
             tokenProvider: StubTokenProvider(result: .failure(AuthError.reauthRequired(configurationName: "personal"))),
             billingClient: StubBillingClient { _ in throw GCPAPIError.unauthorized },
             computeClient: StubComputeClient { _ in throw GCPAPIError.unauthorized },
+            claudeClient: FixedUsage(), codexClient: FixedUsage(),
             antigravityClient: makeUnconfiguredAntigravityClient(),
             discoveredProfilesProvider: { [profile] }
         )
@@ -460,6 +557,7 @@ final class MonitorStoreTests: XCTestCase {
             tokenProvider: tokenProvider,
             billingClient: StubBillingClient { _ in throw GCPAPIError.unauthorized },
             computeClient: computeClient,
+            claudeClient: FixedUsage(), codexClient: FixedUsage(),
             antigravityClient: makeUnconfiguredAntigravityClient(),
             discoveredProfilesProvider: { [profile] }
         )
@@ -519,6 +617,7 @@ final class MonitorStoreTests: XCTestCase {
             tokenProvider: StubTokenProvider(),
             billingClient: billingClient,
             computeClient: computeClient,
+            claudeClient: FixedUsage(), codexClient: FixedUsage(),
             antigravityClient: makeUnconfiguredAntigravityClient(),
             discoveredProfilesProvider: { [profile] }
         )
@@ -569,6 +668,7 @@ final class MonitorStoreTests: XCTestCase {
             tokenProvider: StubTokenProvider(),
             billingClient: billingClient,
             computeClient: makeEmptyComputeClient(),
+            claudeClient: FixedUsage(), codexClient: FixedUsage(),
             antigravityClient: makeUnconfiguredAntigravityClient(),
             discoveredProfilesProvider: { [profile] }
         )
@@ -605,6 +705,7 @@ final class MonitorStoreTests: XCTestCase {
             tokenProvider: StubTokenProvider(),
             billingClient: billingClient,
             computeClient: makeEmptyComputeClient(),
+            claudeClient: FixedUsage(), codexClient: FixedUsage(),
             antigravityClient: makeUnconfiguredAntigravityClient(),
             discoveredProfilesProvider: { [profile] }
         )
@@ -640,6 +741,7 @@ final class MonitorStoreTests: XCTestCase {
             tokenProvider: StubTokenProvider(),
             billingClient: StubBillingClient { month in makeBillingSnapshot(month) },
             computeClient: makeEmptyComputeClient(),
+            claudeClient: FixedUsage(), codexClient: FixedUsage(),
             antigravityClient: makeUnconfiguredAntigravityClient(),
             discoveredProfilesProvider: { [] }
         )
@@ -659,6 +761,7 @@ final class MonitorStoreTests: XCTestCase {
             tokenProvider: StubTokenProvider(),
             billingClient: StubBillingClient { _ in throw GCPAPIError.notFound("unused") },
             computeClient: StubComputeClient { _ in throw GCPAPIError.notFound("unused") },
+            claudeClient: FixedUsage(), codexClient: FixedUsage(),
             antigravityClient: makeUnconfiguredAntigravityClient(),
             updater: updater,
             currentVersionProvider: { "0.1.0" },
@@ -696,6 +799,7 @@ final class MonitorStoreTests: XCTestCase {
             tokenProvider: StubTokenProvider(),
             billingClient: billingClient,
             computeClient: makeEmptyComputeClient(),
+            claudeClient: FixedUsage(), codexClient: FixedUsage(),
             antigravityClient: makeUnconfiguredAntigravityClient(),
             discoveredProfilesProvider: { [profile] }
         )
@@ -722,6 +826,7 @@ final class MonitorStoreTests: XCTestCase {
             tokenProvider: StubTokenProvider(),
             billingClient: billingClient,
             computeClient: makeEmptyComputeClient(),
+            claudeClient: FixedUsage(), codexClient: FixedUsage(),
             antigravityClient: makeUnconfiguredAntigravityClient(),
             discoveredProfilesProvider: { [profile] }
         )
@@ -762,6 +867,7 @@ final class MonitorStoreTests: XCTestCase {
             tokenProvider: StubTokenProvider(),
             billingClient: StubBillingClient { month in makeBillingSnapshot(month) },
             computeClient: makeEmptyComputeClient(),
+            claudeClient: FixedUsage(), codexClient: FixedUsage(),
             antigravityClient: makeUnconfiguredAntigravityClient(),
             discoveredProfilesProvider: { [profile] },
             currentMonthProvider: { clock.month }
@@ -785,6 +891,7 @@ final class MonitorStoreTests: XCTestCase {
             tokenProvider: StubTokenProvider(),
             billingClient: StubBillingClient { _ in throw GCPAPIError.notFound("unused") },
             computeClient: StubComputeClient { _ in throw GCPAPIError.notFound("unused") },
+            claudeClient: FixedUsage(), codexClient: FixedUsage(),
             antigravityClient: makeUnconfiguredAntigravityClient(),
             updater: updater,
             currentVersionProvider: { "0.1.0" },
@@ -865,6 +972,7 @@ final class MonitorStoreTests: XCTestCase {
             tokenProvider: StubTokenProvider(),
             billingClient: billingClient,
             computeClient: computeClient,
+            claudeClient: FixedUsage(), codexClient: FixedUsage(),
             antigravityClient: antigravityClient,
             discoveredProfilesProvider: { [profile] }
         )
@@ -906,6 +1014,7 @@ final class MonitorStoreTests: XCTestCase {
             tokenProvider: StubTokenProvider(),
             billingClient: StubBillingClient { month in makeBillingSnapshot(month, total: 0.01) },
             computeClient: makeEmptyComputeClient(),
+            claudeClient: FixedUsage(), codexClient: FixedUsage(),
             antigravityClient: StubAntigravityClient { now in
                 makeAntigravitySnapshot(fiveHour: 0.79, weekly: 0.68, fetchedAt: now)
             },
@@ -937,6 +1046,7 @@ final class MonitorStoreTests: XCTestCase {
             tokenProvider: StubTokenProvider(),
             billingClient: StubBillingClient { month in makeBillingSnapshot(month, total: 0.0) },
             computeClient: makeEmptyComputeClient(),
+            claudeClient: FixedUsage(), codexClient: FixedUsage(),
             antigravityClient: StubAntigravityClient { _ in throw AntigravityUsageError.cliNotFound },
             discoveredProfilesProvider: { [profile] }
         )
@@ -967,6 +1077,7 @@ final class MonitorStoreTests: XCTestCase {
             tokenProvider: StubTokenProvider(),
             billingClient: StubBillingClient { month in makeBillingSnapshot(month, total: 0.0) },
             computeClient: makeEmptyComputeClient(),
+            claudeClient: FixedUsage(), codexClient: FixedUsage(),
             antigravityClient: antigravityClient,
             discoveredProfilesProvider: { [profile] }
         )
@@ -995,6 +1106,7 @@ final class MonitorStoreTests: XCTestCase {
             tokenProvider: StubTokenProvider(),
             billingClient: StubBillingClient { month in makeBillingSnapshot(month) },
             computeClient: makeEmptyComputeClient(),
+            claudeClient: FixedUsage(), codexClient: FixedUsage(),
             antigravityClient: StubAntigravityClient { now in
                 makeAntigravitySnapshot(fiveHour: 0.79, weekly: 0.68, fetchedAt: now)
             },
@@ -1021,6 +1133,7 @@ final class MonitorStoreTests: XCTestCase {
             tokenProvider: StubTokenProvider(),
             billingClient: StubBillingClient { month in makeBillingSnapshot(month) },
             computeClient: makeEmptyComputeClient(),
+            claudeClient: FixedUsage(), codexClient: FixedUsage(),
             antigravityClient: client,
             discoveredProfilesProvider: { [] }
         )
@@ -1060,6 +1173,7 @@ final class MonitorStoreTests: XCTestCase {
             tokenProvider: StubTokenProvider(),
             billingClient: StubBillingClient { month in makeBillingSnapshot(month) },
             computeClient: makeEmptyComputeClient(),
+            claudeClient: FixedUsage(), codexClient: FixedUsage(),
             antigravityClient: client,
             discoveredProfilesProvider: { [] }
         )
@@ -1099,6 +1213,7 @@ final class MonitorStoreTests: XCTestCase {
             tokenProvider: StubTokenProvider(),
             billingClient: StubBillingClient { month in makeBillingSnapshot(month) },
             computeClient: makeEmptyComputeClient(),
+            claudeClient: FixedUsage(), codexClient: FixedUsage(),
             antigravityClient: client,
             discoveredProfilesProvider: { [] }
         )
@@ -1242,5 +1357,16 @@ private final class MonthClock: @unchecked Sendable {
             current = newValue
             lock.unlock()
         }
+    }
+}
+
+private actor TurnProbe: SubscriptionFetching {
+    private(set) var count = 0
+
+    func fetchUsage(now: Date) throws -> SubscriptionUsage {
+        count += 1
+        let turns = count == 1 ? 1 : 0
+        let json = #"{"local_command":"usage","num_turns":\#(turns),"result":"Current week (all models): 15% used"}"#
+        return try ClaudeUsageParser.parse(Data(json.utf8), now: now)
     }
 }
