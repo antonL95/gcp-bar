@@ -91,6 +91,13 @@ private func makeGCloudComposite(runner: ProcessRunning) -> CompositeTokenProvid
 private let personalMode = AuthMode.gcloud(configurationName: "personal")
 
 final class AuthTests: XCTestCase {
+    @MainActor func testNeutralDirectoryAndEOF() async throws {
+        let runner = FoundationProcessRunner(timeout: 3, currentDirectoryURL: URL(fileURLWithPath: "/"))
+        let output = try await runner.run(executableURL: URL(fileURLWithPath: "/bin/sh"), arguments: ["-c", "read x && exit 1; pwd; head -c 262144 /dev/zero >&2"])
+        XCTAssertEqual(output.stdout, "/\n")
+        XCTAssertEqual(output.stderr.utf8.count, 262144)
+    }
+
     func testGCloudTokenProviderReturnsTrimmedToken() async throws {
         let runner = MockProcessRunner { _, args in
             XCTAssertEqual(args, ["auth", "print-access-token", "--configuration=personal"])

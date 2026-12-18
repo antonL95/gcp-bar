@@ -23,7 +23,10 @@ public enum ProcessRunnerError: Error, Equatable, Sendable {
 public struct FoundationProcessRunner: ProcessRunning {
     private let timeout: TimeInterval
 
-    public init(timeout: TimeInterval = 30) {
+    private let currentDirectoryURL: URL?
+
+    public init(timeout: TimeInterval = 30, currentDirectoryURL: URL? = nil) {
+        self.currentDirectoryURL = currentDirectoryURL
         self.timeout = timeout
     }
 
@@ -59,6 +62,7 @@ public struct FoundationProcessRunner: ProcessRunning {
             let process = Process()
             process.executableURL = executableURL
             process.arguments = arguments
+            process.currentDirectoryURL = currentDirectoryURL
             process.environment = Self.augmentedEnvironment()
             process.standardInput = FileHandle.nullDevice
 
@@ -67,36 +71,49 @@ public struct FoundationProcessRunner: ProcessRunning {
             process.standardOutput = stdoutPipe
             process.standardError = stderrPipe
 
-            process.terminationHandler = { finished in
-                let outData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-                let errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-                let stdout = String(data: outData, encoding: .utf8) ?? ""
-                let stderr = String(data: errData, encoding: .utf8) ?? ""
-                resumer.resume(
-                    with: .success(
-                        ProcessOutput(
-                            exitCode: finished.terminationStatus,
-                            stdout: stdout,
-                            stderr: stderr
-                        )
-                    )
-                )
-            }
-
+            let group = DispatchGroup()
+            group.enter()
+            process.terminationHandler = { _ in group.leave() }
             do {
                 try process.run()
             } catch {
+                process.terminationHandler = nil
+                for pipe in [stdoutPipe, stderrPipe] {
+                    try? pipe.fileHandleForWriting.close()
+                    try? pipe.fileHandleForReading.close()
+                }
                 resumer.resume(with: .failure(error))
                 return
             }
 
+            let stdout = PipeCapture(stdoutPipe, group: group)
+            let stderr = PipeCapture(stderrPipe, group: group)
+            group.notify(queue: .global(qos: .utility)) {
+                resumer.resume(with: .success(ProcessOutput(
+                    exitCode: process.terminationStatus, stdout: stdout.string, stderr: stderr.string
+                )))
+            }
             DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
-                if resumer.resume(with: .failure(ProcessRunnerError.timedOut(seconds: timeout))) {
+                if resumer.resume(with: .failure(ProcessRunnerError.timedOut(seconds: timeout))), process.isRunning {
                     process.terminate()
                 }
             }
         }
     }
+}
+
+private final class PipeCapture: @unchecked Sendable {
+    private let lock = NSLock()
+    private var data = Data()
+
+    init(_ pipe: Pipe, group: DispatchGroup) {
+        DispatchQueue.global(qos: .utility).async(group: group) { [self] in
+            let bytes = pipe.fileHandleForReading.readDataToEndOfFile()
+            lock.withLock { data = bytes }
+        }
+    }
+
+    var string: String { lock.withLock { String(data: data, encoding: .utf8) ?? "" } }
 }
 
 private final class ResumeOnce: @unchecked Sendable {
