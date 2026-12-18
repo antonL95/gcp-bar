@@ -160,36 +160,32 @@ public final class MonitorStore: ObservableObject {
         profileStore.settings(for: profile.id).authModeOverride ?? profile.authMode
     }
 
-    private var isZeroNetSpend: Bool {
-        if let billing = currentMonthBilling.value {
-            return billing.totalNetCost <= 0.005
+    public var menuBarColumns: [MenuBarColumn] {
+        var spend: MenuBarColumn?
+        if activeProfile != nil {
+            if let billing = currentMonthBilling.value {
+                spend = .spend(billing.totalNetCost, currency: billing.currency)
+            } else if let compute = currentMonthCompute.value {
+                spend = .spend(compute.estimatedCostUSD, currency: "USD", estimate: true)
+            }
         }
-        if let compute = currentMonthCompute.value {
-            return compute.estimatedCostUSD <= 0.005
-        }
-        return true
+        return [
+            spend,
+            claudeUsage.value?.weeklyRemaining.map { MenuBarColumn("C", String($0)) },
+            codexUsage.value?.weeklyRemaining.map { MenuBarColumn("X", String($0)) },
+            (antigravityUsage.value?.geminiGroup?.weeklyBucket?.remainingPercent).map { MenuBarColumn("G", String($0)) }
+        ].compactMap { $0 }
     }
 
     public var menuBarTitle: String {
-        let primaryLabel: String
-        if isZeroNetSpend, let agyLabel = antigravityUsage.value?.menuBarLabel {
-            primaryLabel = agyLabel
-        } else if activeProfile == nil {
-            return "GCP"
-        } else if let billing = currentMonthBilling.value {
-            primaryLabel = Self.formatCurrency(billing.totalNetCost, currency: billing.currency)
-        } else if let compute = currentMonthCompute.value {
-            primaryLabel = "~\(Self.formatCurrency(compute.estimatedCostUSD, currency: "USD"))"
-        } else {
-            primaryLabel = "GCP"
+        guard activeProfile != nil else { return "GCP" }
+        if let billing = currentMonthBilling.value {
+            return Self.formatCurrency(billing.totalNetCost, currency: billing.currency)
         }
-
-        let activeVMs = currentMonthCompute.value?.runningVMs.count ?? 0
-        if activeVMs > 0 {
-            let suffix = activeVMs == 1 ? "1 VM" : "\(activeVMs) VMs"
-            return "\(primaryLabel) · \(suffix)"
+        if let compute = currentMonthCompute.value {
+            return "~\(Self.formatCurrency(compute.estimatedCostUSD, currency: "USD"))"
         }
-        return primaryLabel
+        return "GCP"
     }
 
     public var menuBarNeedsAttention: Bool {

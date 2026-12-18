@@ -92,7 +92,8 @@ final class AntigravityUsageClientTests: XCTestCase {
         XCTAssertEqual(recorded.first?.1, ["usage", "--json"])
         XCTAssertEqual(snapshot.fetchedAt, now)
         XCTAssertEqual(snapshot.groups.count, 2)
-        XCTAssertEqual(snapshot.menuBarLabel, "5h 79% · W 68%")
+        XCTAssertEqual(snapshot.geminiGroup?.fiveHourBucket?.remainingPercent, 79)
+        XCTAssertEqual(snapshot.geminiGroup?.weeklyBucket?.remainingPercent, 68)
 
         let geminiWeekly = try XCTUnwrap(snapshot.geminiGroup?.weeklyBucket)
         XCTAssertEqual(geminiWeekly.remainingPercent, 68)

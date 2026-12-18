@@ -121,18 +121,6 @@ public struct AntigravityUsageSnapshot: Equatable, Codable, Sendable {
                 group.buckets.contains { $0.id.lowercased().hasPrefix("gemini-") }
         }
     }
-
-    public var menuBarLabel: String? {
-        guard let gemini = geminiGroup else { return nil }
-        var parts: [String] = []
-        if let fiveHour = gemini.fiveHourBucket, !fiveHour.isDisabled {
-            parts.append("5h \(fiveHour.remainingPercent)%")
-        }
-        if let weekly = gemini.weeklyBucket {
-            parts.append("W \(weekly.remainingPercent)%")
-        }
-        return parts.isEmpty ? nil : parts.joined(separator: " · ")
-    }
 }
 
 public enum AntigravityResetFormatter {

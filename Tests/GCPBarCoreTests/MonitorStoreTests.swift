@@ -192,6 +192,38 @@ private actor PendingUsage: SubscriptionFetching {
 
 @MainActor
 final class MonitorStoreTests: XCTestCase {
+    func testSpendAndWeeklyColumns() async throws {
+        XCTAssertNil(MenuBarColumn.spend(0.005, currency: "USD"))
+        XCTAssertNil(MenuBarColumn.spend(-1, currency: "USD"))
+        XCTAssertEqual(MenuBarColumn.spend(0.01, currency: "USD"), .init("$", "<1"))
+        XCTAssertEqual(MenuBarColumn.spend(1234, currency: "EUR"), .init("€", "1.2k"))
+        XCTAssertEqual(MenuBarColumn.spend(14.32, currency: "USD", estimate: true), .init("~$", "14"))
+        let (d, key) = try makeDefaults()
+        defer { d.removePersistentDomain(forName: key) }
+        func fixed(_ used: Double) -> FixedUsage {
+            FixedUsage(.success(SubscriptionUsage([UsageWindow("Session", used: 5), UsageWindow("Week", used: used, weekly: true)], at: .now)))
+        }
+        let profile = makeGCloudProfile()
+        let ps = ProfileStore(userDefaults: d)
+        ps.saveSettings(ProfileSettings(bigQueryTable: "proj-1.billing.export_v1"), for: profile.id)
+        let store = MonitorStore(profileStore: ps, keychain: StubKeychain(), tokenProvider: StubTokenProvider(),
+            billingClient: StubBillingClient { makeBillingSnapshot($0, total: 14.32) },
+            computeClient: makeEmptyComputeClient(), claudeClient: fixed(38), codexClient: fixed(20),
+            antigravityClient: StubAntigravityClient { makeAntigravitySnapshot(fiveHour: 0.79, weekly: 0.68, fetchedAt: $0) },
+            discoveredProfilesProvider: { [profile] })
+        await store.refreshNow()
+        XCTAssertEqual(store.menuBarColumns, [.init("$", "14"), .init("C", "62"), .init("X", "80"), .init("G", "68")])
+    }
+
+    func testNoWeeklyFallback() async throws {
+        let (d, key) = try makeDefaults()
+        defer { d.removePersistentDomain(forName: key) }
+        let store = quotaStore(d, FixedUsage(.success(SubscriptionUsage([UsageWindow("Session", used: 1)], at: .now))), FixedUsage())
+        await store.refreshNow()
+        XCTAssertEqual(store.menuBarColumns, [])
+        XCTAssertEqual(store.menuBarTitle, "GCP")
+    }
+
     func testPathAndPolling() async throws {
         for isC in [true, false] {
             let (d, key) = try makeDefaults()
@@ -316,7 +348,7 @@ final class MonitorStoreTests: XCTestCase {
         return (defaults, suite)
     }
 
-    func testMenuBarLabelUsesBigQuerySpendAndActiveVMCount() async throws {
+    func testSpendOmitsVMCount() async throws {
         let (defaults, suite) = try makeDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
 
@@ -370,7 +402,8 @@ final class MonitorStoreTests: XCTestCase {
         )
 
         await store.refreshNow()
-        XCTAssertEqual(store.menuBarTitle, "$14.32 · 2 VMs")
+        XCTAssertEqual(store.menuBarColumns, [.init("$", "14")])
+        XCTAssertEqual(store.currentMonthCompute.value?.runningVMs.count, 2)
 
         await store.updateActiveProfileSettings(ProfileSettings(bigQueryTable: nil))
         await computeClient.setHandler { month in
@@ -385,7 +418,7 @@ final class MonitorStoreTests: XCTestCase {
             )
         }
         await store.refreshNow()
-        XCTAssertEqual(store.menuBarTitle, "~$0.14")
+        XCTAssertEqual(store.menuBarColumns, [.init("~$", "<1")])
     }
 
     func testSelectingPastMonthKeepsMenuBarPinnedToCurrentMonth() async throws {
@@ -443,10 +476,10 @@ final class MonitorStoreTests: XCTestCase {
         )
 
         await store.refreshNow()
-        XCTAssertEqual(store.menuBarTitle, "$14.32")
+        XCTAssertEqual(store.menuBarColumns, [.init("$", "14")])
 
         await store.selectMonth(previousMonth)
-        XCTAssertEqual(store.menuBarTitle, "$14.32")
+        XCTAssertEqual(store.menuBarColumns, [.init("$", "14")])
         if case .loaded(let snapshot) = store.popoverBilling {
             XCTAssertEqual(snapshot.month, previousMonth)
             XCTAssertEqual(snapshot.totalNetCost, 9.50, accuracy: 0.001)
@@ -900,7 +933,7 @@ final class MonitorStoreTests: XCTestCase {
             return XCTFail("Expected current month billing, got \(store.popoverBilling)")
         }
         XCTAssertEqual(current.totalNetCost, 20.00, accuracy: 0.001)
-        XCTAssertEqual(store.menuBarTitle, "$20.00")
+        XCTAssertEqual(store.menuBarColumns, [.init("$", "20")])
     }
     func testMonthRolloverKeepsPopoverOnLiveMonth() async throws {
         let (defaults, suite) = try makeDefaults()
@@ -1028,7 +1061,7 @@ final class MonitorStoreTests: XCTestCase {
         )
 
         await store.refreshNow()
-        XCTAssertEqual(store.menuBarTitle, "5h 79% · W 68%")
+        XCTAssertEqual(store.menuBarColumns, [.init("G", "68")])
 
         await computeClient.setHandler { month in
             ComputeSnapshot(
@@ -1044,10 +1077,10 @@ final class MonitorStoreTests: XCTestCase {
             )
         }
         await store.refreshNow()
-        XCTAssertEqual(store.menuBarTitle, "5h 79% · W 68% · 1 VM")
+        XCTAssertEqual(store.menuBarColumns, [.init("G", "68")])
     }
 
-    func testMenuBarSwitchesToCurrencyWhenNetSpendExceedsZero() async throws {
+    func testPositiveSpendCoexistsWithWeeklyQuota() async throws {
         let (defaults, suite) = try makeDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
 
@@ -1072,7 +1105,7 @@ final class MonitorStoreTests: XCTestCase {
         )
 
         await store.refreshNow()
-        XCTAssertEqual(store.menuBarTitle, "$0.01")
+        XCTAssertEqual(store.menuBarColumns, [.init("$", "<1"), .init("G", "68")])
         if case .loaded = store.antigravityUsage {
         } else {
             XCTFail("Expected antigravityUsage to remain loaded for popover display")
@@ -1103,6 +1136,7 @@ final class MonitorStoreTests: XCTestCase {
 
         await store.refreshNow()
         XCTAssertEqual(store.antigravityUsage, .unconfigured)
+        XCTAssertEqual(store.menuBarColumns, [])
         XCTAssertEqual(store.menuBarTitle, "$0.00")
         XCTAssertFalse(store.menuBarNeedsAttention)
     }
@@ -1137,13 +1171,13 @@ final class MonitorStoreTests: XCTestCase {
         await store.refreshNow()
 
         if case .stale(let snapshot, let message) = store.antigravityUsage {
-            XCTAssertEqual(snapshot.menuBarLabel, "5h 79% · W 68%")
+            XCTAssertEqual(snapshot.geminiGroup?.weeklyBucket?.remainingPercent, 68)
             XCTAssertEqual(message, "offline")
         } else {
             XCTFail("Expected stale antigravityUsage, got \(store.antigravityUsage)")
         }
         XCTAssertFalse(store.menuBarNeedsAttention)
-        XCTAssertEqual(store.menuBarTitle, "5h 79% · W 68%")
+        XCTAssertEqual(store.menuBarColumns, [.init("G", "68")])
     }
 
     func testAntigravityRefreshesEvenWithoutGCPProfiles() async throws {
@@ -1169,7 +1203,7 @@ final class MonitorStoreTests: XCTestCase {
         } else {
             XCTFail("Expected antigravityUsage to load even without GCP profiles")
         }
-        XCTAssertEqual(store.menuBarTitle, "5h 79% · W 68%")
+        XCTAssertEqual(store.menuBarColumns, [.init("G", "68")])
     }
 
     func testUpdatingCustomAgyPathTriggersImmediateAntigravityRefresh() async throws {
@@ -1206,7 +1240,7 @@ final class MonitorStoreTests: XCTestCase {
         }
 
         if case .loaded(let snapshot) = store.antigravityUsage {
-            XCTAssertEqual(snapshot.menuBarLabel, "5h 85% · W 72%")
+            XCTAssertEqual(snapshot.geminiGroup?.weeklyBucket?.remainingPercent, 72)
         } else {
             XCTFail("Expected updating customAgyPath to trigger an immediate refresh, got \(store.antigravityUsage)")
         }
@@ -1246,7 +1280,7 @@ final class MonitorStoreTests: XCTestCase {
         await firstRefresh.value
 
         if case .loaded(let snapshot) = store.antigravityUsage {
-            XCTAssertEqual(snapshot.menuBarLabel, "5h 80% · W 70%")
+            XCTAssertEqual(snapshot.geminiGroup?.weeklyBucket?.remainingPercent, 70)
         } else {
             XCTFail("Expected newer Antigravity snapshot to survive older failed refresh, got \(store.antigravityUsage)")
         }

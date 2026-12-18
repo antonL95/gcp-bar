@@ -8,7 +8,7 @@ final class AntigravityModelsTests: XCTestCase {
         return try XCTUnwrap(formatter.date(from: iso))
     }
 
-    func testMenuBarLabelUsesGeminiFiveHourAndWeeklyRemaining() throws {
+    func testGeminiSelectionUsesGeminiFiveHourAndWeeklyRemaining() throws {
         let snapshot = AntigravityUsageSnapshot(
             description: "Quota summary",
             groups: [
@@ -64,10 +64,11 @@ final class AntigravityModelsTests: XCTestCase {
             fetchedAt: try makeDate("2026-12-06T11:20:00Z")
         )
 
-        XCTAssertEqual(snapshot.menuBarLabel, "5h 79% · W 68%")
+        XCTAssertEqual(snapshot.geminiGroup?.fiveHourBucket?.remainingPercent, 79)
+        XCTAssertEqual(snapshot.geminiGroup?.weeklyBucket?.remainingPercent, 68)
     }
 
-    func testMenuBarLabelOmitsDisabledFiveHourBucket() throws {
+    func testGeminiSelectionOmitsDisabledFiveHourBucket() throws {
         let snapshot = AntigravityUsageSnapshot(
             description: "",
             groups: [
@@ -99,7 +100,8 @@ final class AntigravityModelsTests: XCTestCase {
             fetchedAt: try makeDate("2026-12-06T11:20:00Z")
         )
 
-        XCTAssertEqual(snapshot.menuBarLabel, "W 0%")
+        XCTAssertEqual(snapshot.geminiGroup?.fiveHourBucket?.isDisabled, true)
+        XCTAssertEqual(snapshot.geminiGroup?.weeklyBucket?.remainingPercent, 0)
     }
 
     func testRemainingPercentClampsOutOfRangeValues() {
