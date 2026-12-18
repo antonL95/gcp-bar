@@ -67,6 +67,8 @@ public final class MonitorStore: ObservableObject {
     private let currentMonthProvider: @Sendable () -> YearMonth
     private var billingPollingTask: Task<Void, Never>?
     private var computePollingTask: Task<Void, Never>?
+    private var claudePollingTask: Task<Void, Never>?
+    private var codexPollingTask: Task<Void, Never>?
     private var antigravityPollingTask: Task<Void, Never>?
     private var updatePollingTask: Task<Void, Never>?
     private var profileGeneration: UInt64 = 0
@@ -251,9 +253,33 @@ public final class MonitorStore: ObservableObject {
 
     public func updateGlobalSettings(_ settings: GlobalSettings) {
         let agyPathChanged = globalSettings.customAgyPath != settings.customAgyPath
+        let claudeChanged = globalSettings.customClaudePath != settings.customClaudePath
+        if claudeChanged {
+            claudeGeneration &+= 1
+            claudeUsage = .idle
+        }
+        let codexChanged = globalSettings.customCodexPath != settings.customCodexPath
+        if codexChanged {
+            codexGeneration &+= 1
+            codexUsage = .idle
+        }
         globalSettings = settings
         profileStore.saveGlobalSettings(settings)
         restartPolling()
+        if claudeChanged {
+            let generation = claudeGeneration
+            Task {
+                guard generation == claudeGeneration else { return }
+                await refreshClaudeUsage()
+            }
+        }
+        if codexChanged {
+            let generation = codexGeneration
+            Task {
+                guard generation == codexGeneration else { return }
+                await refreshCodexUsage()
+            }
+        }
         if agyPathChanged {
             Task { await refreshAntigravityUsage() }
         }
@@ -468,11 +494,39 @@ public final class MonitorStore: ObservableObject {
         }
     }
 
+    var quotaPollingMinutes: Int { max(1, globalSettings.antigravityRefreshMinutes) }
+
+    var subscriptionPollingActive: Bool {
+        claudePollingTask?.isCancelled == false && codexPollingTask?.isCancelled == false
+    }
+
+    private func subscriptionPolling(
+        _ refresh: @escaping @MainActor (MonitorStore) async -> SectionState<SubscriptionUsage>
+    ) -> Task<Void, Never> {
+        let seconds = Double(quotaPollingMinutes) * 60
+        return Task { [weak self] in
+            var multiplier = 1.0
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(seconds * multiplier)) } catch { break }
+                guard let self, !Task.isCancelled else { break }
+                switch await refresh(self) {
+                case .failed, .stale: multiplier = min(4, multiplier * 2)
+                default: multiplier = 1
+                }
+            }
+        }
+    }
+
+    func pollClaude() async {
+        guard !claudeUsage.isLoading, !Task.isCancelled else { return }
+        await refreshClaudeUsage()
+    }
+
     public func startPolling() {
         stopPolling()
         let bqInterval = max(1, globalSettings.bigQueryRefreshMinutes)
         let computeInterval = max(1, globalSettings.computeRefreshMinutes)
-        let antigravityInterval = max(1, globalSettings.antigravityRefreshMinutes)
+        let antigravityInterval = quotaPollingMinutes
 
         billingPollingTask = Task { [weak self] in
             while !Task.isCancelled {
@@ -488,6 +542,16 @@ public final class MonitorStore: ObservableObject {
                 if Task.isCancelled { break }
                 await self?.refreshCurrentMonth(includeBilling: false, includeCompute: true)
             }
+        }
+
+        claudePollingTask = subscriptionPolling { store in
+            await store.pollClaude()
+            return store.claudeUsage
+        }
+
+        codexPollingTask = subscriptionPolling { store in
+            if !store.codexUsage.isLoading { await store.refreshCodexUsage() }
+            return store.codexUsage
         }
 
         antigravityPollingTask = Task { [weak self] in
@@ -515,16 +579,20 @@ public final class MonitorStore: ObservableObject {
     public func stopPolling() {
         billingPollingTask?.cancel()
         computePollingTask?.cancel()
+        claudePollingTask?.cancel()
+        codexPollingTask?.cancel()
         antigravityPollingTask?.cancel()
         updatePollingTask?.cancel()
         billingPollingTask = nil
         computePollingTask = nil
+        claudePollingTask = nil
+        codexPollingTask = nil
         antigravityPollingTask = nil
         updatePollingTask = nil
     }
 
     private func restartPolling() {
-        if billingPollingTask != nil || computePollingTask != nil || antigravityPollingTask != nil {
+        if billingPollingTask != nil || computePollingTask != nil || claudePollingTask != nil || codexPollingTask != nil || antigravityPollingTask != nil {
             startPolling()
         }
     }

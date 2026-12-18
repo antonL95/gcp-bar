@@ -192,6 +192,56 @@ private actor PendingUsage: SubscriptionFetching {
 
 @MainActor
 final class MonitorStoreTests: XCTestCase {
+    func testPathAndPolling() async throws {
+        for isC in [true, false] {
+            let (d, key) = try makeDefaults()
+            defer { d.removePersistentDomain(forName: key) }
+            let p = PendingUsage()
+            let store = isC ? quotaStore(d, p, FixedUsage()) : quotaStore(d, FixedUsage(), p)
+            let state = { @MainActor in isC ? store.claudeUsage : store.codexUsage }
+            let old = Task { await store.refreshNow() }
+            try await p.wait(1)
+            var settings = store.globalSettings
+            settings.antigravityRefreshMinutes = 0
+            if isC { settings.customClaudePath = "/new" } else { settings.customCodexPath = "/new" }
+            store.updateGlobalSettings(settings)
+            await p.finish(0, .success(SubscriptionUsage([UsageWindow("old", used: 1)], at: .now)))
+            await old.value
+            try await p.wait(2)
+            XCTAssertNil(state().value)
+            await p.finish(1, .failure(.cliNotFound))
+            for _ in 0..<1000 {
+                if state() == .unconfigured { break }
+                await Task.yield()
+            }
+            XCTAssertEqual(state(), .unconfigured)
+            XCTAssertEqual(store.quotaPollingMinutes, 1)
+            store.startPolling()
+            defer { store.stopPolling() }
+            XCTAssertTrue(store.subscriptionPollingActive)
+            settings.antigravityRefreshMinutes = 13
+            store.updateGlobalSettings(settings)
+            XCTAssertEqual(store.quotaPollingMinutes, 13)
+            XCTAssertTrue(store.subscriptionPollingActive)
+            store.stopPolling()
+            XCTAssertFalse(store.subscriptionPollingActive)
+        }
+    }
+
+    func testPathAndPollingSkipsBusyAndRestoresCancellation() async throws {
+        let (d, key) = try makeDefaults()
+        defer { d.removePersistentDomain(forName: key) }
+        let p = PendingUsage()
+        let store = quotaStore(d, p, FixedUsage())
+        let poll = Task { await store.pollClaude() }
+        try await p.wait(1)
+        await store.pollClaude()
+        poll.cancel()
+        await p.finish(0, .failure(.timedOut))
+        await poll.value
+        XCTAssertEqual(store.claudeUsage, .idle)
+    }
+
     private func quotaStore(_ defaults: UserDefaults, _ c: any SubscriptionFetching, _ x: any SubscriptionFetching) -> MonitorStore {
         MonitorStore(profileStore: ProfileStore(userDefaults: defaults), keychain: StubKeychain(),
                      tokenProvider: StubTokenProvider(), claudeClient: c, codexClient: x,
