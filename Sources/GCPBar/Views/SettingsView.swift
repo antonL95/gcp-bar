@@ -16,6 +16,8 @@ struct SettingsView: View {
     @State private var antigravityRefreshMinutes = 5
     @State private var customGCloudPath = ""
     @State private var customAgyPath = ""
+    @State private var customClaudePath = ""
+    @State private var customCodexPath = ""
     @State private var automaticallyCheckForUpdates = true
     @State private var automaticallyInstallUpdates = false
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
@@ -260,7 +262,7 @@ struct SettingsView: View {
             }
 
             HStack {
-                Text("Antigravity")
+                Text("Quota refresh")
                     .font(.caption)
                 Spacer()
                 Stepper(
@@ -273,6 +275,10 @@ struct SettingsView: View {
                 .monospacedDigit()
                 .controlSize(.small)
             }
+
+            Text("Applies to Claude, Codex and Antigravity.")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
         }
         .modernCard()
 
@@ -287,6 +293,18 @@ struct SettingsView: View {
 
             labeledField("Custom agy Path (optional)") {
                 TextField("~/.local/bin/agy", text: $customAgyPath)
+                    .textFieldStyle(.roundedBorder)
+                    .controlSize(.small)
+            }
+
+            labeledField("Custom claude Path (optional)") {
+                TextField("~/.local/bin/claude", text: $customClaudePath)
+                    .textFieldStyle(.roundedBorder)
+                    .controlSize(.small)
+            }
+
+            labeledField("Custom codex Path (optional)") {
+                TextField("~/.local/bin/codex", text: $customCodexPath)
                     .textFieldStyle(.roundedBorder)
                     .controlSize(.small)
             }
@@ -433,6 +451,8 @@ struct SettingsView: View {
         antigravityRefreshMinutes = global.antigravityRefreshMinutes
         customGCloudPath = global.customGCloudPath ?? ""
         customAgyPath = global.customAgyPath ?? ""
+        customClaudePath = global.customClaudePath ?? ""
+        customCodexPath = global.customCodexPath ?? ""
         automaticallyCheckForUpdates = global.automaticallyCheckForUpdates
         automaticallyInstallUpdates = global.automaticallyInstallUpdates
         launchAtLogin = SMAppService.mainApp.status == .enabled
@@ -442,12 +462,16 @@ struct SettingsView: View {
     private func saveGeneralSettings() {
         let trimmedGCloud = customGCloudPath.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedAgy = customAgyPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedClaude = customClaudePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedCodex = customCodexPath.trimmingCharacters(in: .whitespacesAndNewlines)
         let updated = GlobalSettings(
             bigQueryRefreshMinutes: bigQueryRefreshMinutes,
             computeRefreshMinutes: computeRefreshMinutes,
             antigravityRefreshMinutes: antigravityRefreshMinutes,
             customGCloudPath: trimmedGCloud.isEmpty ? nil : trimmedGCloud,
             customAgyPath: trimmedAgy.isEmpty ? nil : trimmedAgy,
+            customClaudePath: trimmedClaude.isEmpty ? nil : trimmedClaude,
+            customCodexPath: trimmedCodex.isEmpty ? nil : trimmedCodex,
             automaticallyCheckForUpdates: automaticallyCheckForUpdates,
             automaticallyInstallUpdates: automaticallyCheckForUpdates && automaticallyInstallUpdates
         )
