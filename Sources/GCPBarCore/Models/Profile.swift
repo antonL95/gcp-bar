@@ -94,6 +94,8 @@ public struct GlobalSettings: Hashable, Codable, Sendable {
     public var antigravityRefreshMinutes: Int
     public var customGCloudPath: String?
     public var customAgyPath: String?
+    public var customClaudePath: String?
+    public var customCodexPath: String?
     public var automaticallyCheckForUpdates: Bool
     public var automaticallyInstallUpdates: Bool
 
@@ -103,6 +105,8 @@ public struct GlobalSettings: Hashable, Codable, Sendable {
         antigravityRefreshMinutes: Int = 5,
         customGCloudPath: String? = nil,
         customAgyPath: String? = nil,
+        customClaudePath: String? = nil,
+        customCodexPath: String? = nil,
         automaticallyCheckForUpdates: Bool = true,
         automaticallyInstallUpdates: Bool = false
     ) {
@@ -111,6 +115,8 @@ public struct GlobalSettings: Hashable, Codable, Sendable {
         self.antigravityRefreshMinutes = antigravityRefreshMinutes
         self.customGCloudPath = customGCloudPath
         self.customAgyPath = customAgyPath
+        self.customClaudePath = customClaudePath
+        self.customCodexPath = customCodexPath
         self.automaticallyCheckForUpdates = automaticallyCheckForUpdates
         self.automaticallyInstallUpdates = automaticallyInstallUpdates
     }
@@ -122,6 +128,8 @@ public struct GlobalSettings: Hashable, Codable, Sendable {
         antigravityRefreshMinutes = try container.decodeIfPresent(Int.self, forKey: .antigravityRefreshMinutes) ?? 5
         customGCloudPath = try container.decodeIfPresent(String.self, forKey: .customGCloudPath)
         customAgyPath = try container.decodeIfPresent(String.self, forKey: .customAgyPath)
+        customClaudePath = try container.decodeIfPresent(String.self, forKey: .customClaudePath)
+        customCodexPath = try container.decodeIfPresent(String.self, forKey: .customCodexPath)
         automaticallyCheckForUpdates = try container.decodeIfPresent(Bool.self, forKey: .automaticallyCheckForUpdates) ?? true
         automaticallyInstallUpdates = try container.decodeIfPresent(Bool.self, forKey: .automaticallyInstallUpdates) ?? false
     }

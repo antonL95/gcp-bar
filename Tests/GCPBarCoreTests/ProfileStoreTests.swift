@@ -148,9 +148,24 @@ final class ProfileStoreTests: XCTestCase {
             computeRefreshMinutes: 10,
             antigravityRefreshMinutes: 2,
             customGCloudPath: "/opt/homebrew/bin/gcloud",
-            customAgyPath: "/Users/test/.local/bin/agy"
+            customAgyPath: "/Users/test/.local/bin/agy",
+            customClaudePath: "/c",
+            customCodexPath: "/x"
         )
         let encoded = try JSONEncoder().encode(custom)
         XCTAssertEqual(try JSONDecoder().decode(GlobalSettings.self, from: encoded), custom)
+    }
+
+    func testSubscriptionPaths() throws {
+        let legacy = Data(#"{"antigravityRefreshMinutes":17,"customAgyPath":"/a","automaticallyCheckForUpdates":false}"#.utf8)
+        var s = try JSONDecoder().decode(GlobalSettings.self, from: legacy)
+        XCTAssertNil(s.customClaudePath)
+        XCTAssertNil(s.customCodexPath)
+        XCTAssertEqual(s.antigravityRefreshMinutes, 17)
+        XCTAssertEqual(s.customAgyPath, "/a")
+        XCTAssertFalse(s.automaticallyCheckForUpdates)
+        s.customClaudePath = "/c"
+        s.customCodexPath = "/x"
+        XCTAssertEqual(try JSONDecoder().decode(GlobalSettings.self, from: JSONEncoder().encode(s)), s)
     }
 }
