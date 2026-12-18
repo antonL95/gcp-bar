@@ -26,11 +26,19 @@ struct PopoverView: View {
         }
         .onAppear {
             if store.activeProfile != nil, case .idle = store.currentMonthCompute {
-                Task { await store.refreshNow() }
-            } else if case .idle = store.antigravityUsage {
-                Task { await store.refreshAntigravityUsage() }
+                Task { await store.refreshNow(manual: false) }
+            } else {
+                if case .idle = store.claudeUsage { Task { await store.refreshClaudeUsage() } }
+                if case .idle = store.codexUsage { Task { await store.refreshCodexUsage() } }
+                if case .idle = store.antigravityUsage { Task { await store.refreshAntigravityUsage() } }
             }
         }
+    }
+
+    @ViewBuilder private var quotaCards: some View {
+        SubscriptionSectionView(title: "Claude Quota", state: store.claudeUsage)
+        SubscriptionSectionView(title: "Codex Quota", state: store.codexUsage)
+        AntigravitySectionView(state: store.antigravityUsage)
     }
 
     private var dashboardContent: some View {
@@ -45,7 +53,7 @@ struct PopoverView: View {
             if store.activeProfile == nil {
                 ScrollView(.vertical, showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 10) {
-                        AntigravitySectionView(state: store.antigravityUsage)
+                        quotaCards
 
                         emptyProfilesState
                             .modernCard()
@@ -64,7 +72,7 @@ struct PopoverView: View {
                             onOpenSettings: openSettings
                         )
 
-                        AntigravitySectionView(state: store.antigravityUsage)
+                        quotaCards
 
                         ComputeSectionView(
                             state: store.popoverCompute,
@@ -278,6 +286,8 @@ struct PopoverView: View {
         let dates = [
             store.popoverBilling.value?.fetchedAt,
             store.popoverCompute.value?.fetchedAt,
+            store.claudeUsage.value?.fetchedAt,
+            store.codexUsage.value?.fetchedAt,
             store.antigravityUsage.value?.fetchedAt
         ].compactMap { $0 }
         return dates.max()
