@@ -96,13 +96,61 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         let symbolName = store.menuBarNeedsAttention ? "exclamationmark.triangle.fill" : "cloud.fill"
         let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "GCP Bar")
         image?.isTemplate = true
-        button.image = image
+        let columns = store.menuBarColumns
+        let warning = store.menuBarNeedsAttention ? "GCP warning, " : ""
+        let names = ["C": "Claude", "X": "Codex", "G": "Gemini"]
+        let summary = columns.map { column in
+            if let provider = names[column.label] {
+                return "\(provider) weekly remaining \(column.value)%"
+            }
+            let prefix = column.label == "~$" ? "Estimated spend $" : "Spend \(column.label)"
+            return prefix + (column.value == "<1" ? " less than 1" : column.value)
+        }.joined(separator: ", ")
+        button.setAccessibilityLabel(warning + (columns.isEmpty ? store.menuBarTitle : summary))
 
-        let font = NSFont.monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
-        button.attributedTitle = NSAttributedString(
-            string: " \(store.menuBarTitle)",
-            attributes: [.font: font]
-        )
+        if let image, !columns.isEmpty {
+            button.title = ""
+            button.attributedTitle = NSAttributedString(string: "")
+            button.imagePosition = .imageOnly
+            button.image = columnImage(symbol: image, columns: columns)
+        } else {
+            button.imagePosition = .imageLeading
+            button.image = image
+            let title = columns.isEmpty ? store.menuBarTitle : columns.map { $0.label + $0.value }.joined(separator: " ")
+            let font = NSFont.monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
+            button.attributedTitle = NSAttributedString(string: " " + title, attributes: [.font: font])
+        }
+    }
+
+    private func columnImage(symbol: NSImage, columns: [MenuBarColumn]) -> NSImage {
+        let labelFont = NSFont.systemFont(ofSize: 8, weight: .semibold)
+        let valueFont = NSFont.monospacedDigitSystemFont(ofSize: 9, weight: .medium)
+        let rows = columns.map { column in
+            [
+                NSAttributedString(string: column.label, attributes: [.font: labelFont, .foregroundColor: NSColor.black]),
+                NSAttributedString(string: column.value, attributes: [.font: valueFont, .foregroundColor: NSColor.black])
+            ]
+        }
+        let widths = rows.map { ceil(max($0[0].size().width, $0[1].size().width)) + 4 }
+        let size = NSSize(width: widths.reduce(19, +), height: 20)
+        let image = NSImage(size: size, flipped: false, drawingHandler: { _ in
+            let scale = 15 / max(symbol.size.width, symbol.size.height)
+            let width = symbol.size.width * scale
+            let height = symbol.size.height * scale
+            symbol.draw(in: NSRect(x: (15 - width) / 2, y: (20 - height) / 2, width: width, height: height))
+            var x: CGFloat = 19
+            for (row, columnWidth) in zip(rows, widths) {
+                for (text, center) in zip(row, [CGFloat(15), 5]) {
+                    let metrics = text.size()
+                    text.draw(at: NSPoint(x: (x + (columnWidth - metrics.width) / 2).rounded(),
+                                          y: (center - metrics.height / 2).rounded()))
+                }
+                x += columnWidth
+            }
+            return true
+        })
+        image.isTemplate = true
+        return image
     }
 
     @objc private func handleStatusItemClick(_ sender: NSStatusBarButton) {
