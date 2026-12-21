@@ -92,7 +92,7 @@ private actor StubComputeClient: ComputeEngineFetching {
 }
 
 private actor StubUpdater: AppUpdating {
-    let release: ReleaseInfo
+    let release: ReleaseInfo?
     private(set) var installStarted = false
     private(set) var installWasCancelledOnResume: Bool?
     private var installContinuation: CheckedContinuation<Void, Error>?
@@ -101,7 +101,7 @@ private actor StubUpdater: AppUpdating {
     private(set) var heldCheckCount = 0
     private var checkContinuations: [CheckedContinuation<Void, Never>] = []
 
-    init(release: ReleaseInfo) {
+    init(release: ReleaseInfo? = nil) {
         self.release = release
     }
 
@@ -294,6 +294,38 @@ private actor PendingCompute: ComputeEngineFetching {
 }
 
 @MainActor
+private func makeStore(
+    _ defaults: UserDefaults,
+    profileStore: ProfileStore? = nil,
+    keychain: any KeychainStoring = StubKeychain(),
+    tokenProvider: any AccessTokenProviding = StubTokenProvider(),
+    billingClient: any BigQueryBillingFetching = StubBillingClient { _ in throw GCPAPIError.notFound("unused") },
+    computeClient: any ComputeEngineFetching = StubComputeClient { _ in throw GCPAPIError.notFound("unused") },
+    claudeClient: any SubscriptionFetching = FixedUsage(),
+    codexClient: any SubscriptionFetching = FixedUsage(),
+    antigravityClient: any AntigravityUsageFetching = makeUnconfiguredAntigravityClient(),
+    updater: any AppUpdating = StubUpdater(),
+    currentVersionProvider: @escaping @Sendable () -> String = { "0.0.0" },
+    discoveredProfilesProvider: @escaping @Sendable () -> [Profile] = { [] },
+    currentMonthProvider: @escaping @Sendable () -> YearMonth = { YearMonth.current() }
+) -> MonitorStore {
+    MonitorStore(
+        profileStore: profileStore ?? ProfileStore(userDefaults: defaults),
+        keychain: keychain,
+        tokenProvider: tokenProvider,
+        billingClient: billingClient,
+        computeClient: computeClient,
+        claudeClient: claudeClient,
+        codexClient: codexClient,
+        antigravityClient: antigravityClient,
+        updater: updater,
+        currentVersionProvider: currentVersionProvider,
+        discoveredProfilesProvider: discoveredProfilesProvider,
+        currentMonthProvider: currentMonthProvider
+    )
+}
+
+@MainActor
 private struct PendingMonths {
     let store: MonitorStore
     let billing = PendingBilling()
@@ -305,14 +337,11 @@ private struct PendingMonths {
         for profile in profiles {
             profileStore.saveSettings(ProfileSettings(bigQueryTable: "proj-1.billing.export_v1"), for: profile.id)
         }
-        store = MonitorStore(
+        store = makeStore(
+            defaults,
             profileStore: profileStore,
-            keychain: StubKeychain(),
-            tokenProvider: StubTokenProvider(),
             billingClient: billing,
             computeClient: compute,
-            claudeClient: FixedUsage(), codexClient: FixedUsage(),
-            antigravityClient: makeUnconfiguredAntigravityClient(),
             discoveredProfilesProvider: { profiles },
             currentMonthProvider: { [current] in current }
         )
@@ -348,11 +377,16 @@ final class MonitorStoreTests: XCTestCase {
         let profile = makeGCloudProfile()
         let ps = ProfileStore(userDefaults: d)
         ps.saveSettings(ProfileSettings(bigQueryTable: "proj-1.billing.export_v1"), for: profile.id)
-        let store = MonitorStore(profileStore: ps, keychain: StubKeychain(), tokenProvider: StubTokenProvider(),
+        let store = makeStore(
+            d,
+            profileStore: ps,
             billingClient: StubBillingClient { makeBillingSnapshot($0, total: 14.32) },
-            computeClient: makeEmptyComputeClient(), claudeClient: fixed(38), codexClient: fixed(20),
+            computeClient: makeEmptyComputeClient(),
+            claudeClient: fixed(38),
+            codexClient: fixed(20),
             antigravityClient: StubAntigravityClient { makeAntigravitySnapshot(fiveHour: 0.79, weekly: 0.68, fetchedAt: $0) },
-            discoveredProfilesProvider: { [profile] })
+            discoveredProfilesProvider: { [profile] }
+        )
         await store.refreshNow()
         XCTAssertEqual(store.menuBarColumns, [.init("$", "14"), .init("C", "62"), .init("X", "80"), .init("G", "68")])
     }
@@ -360,7 +394,11 @@ final class MonitorStoreTests: XCTestCase {
     func testNoWeeklyFallback() async throws {
         let (d, key) = try makeDefaults()
         defer { d.removePersistentDomain(forName: key) }
-        let store = quotaStore(d, FixedUsage(.success(SubscriptionUsage([UsageWindow("Session", used: 1)], at: .now))), FixedUsage())
+        let store = makeStore(
+            d,
+            claudeClient: FixedUsage(.success(SubscriptionUsage([UsageWindow("Session", used: 1)], at: .now))),
+            codexClient: FixedUsage()
+        )
         await store.refreshNow()
         XCTAssertEqual(store.menuBarColumns, [])
         XCTAssertEqual(store.menuBarTitle, "GCP")
@@ -371,7 +409,7 @@ final class MonitorStoreTests: XCTestCase {
             let (d, key) = try makeDefaults()
             defer { d.removePersistentDomain(forName: key) }
             let p = PendingUsage()
-            let store = isC ? quotaStore(d, p, FixedUsage()) : quotaStore(d, FixedUsage(), p)
+            let store = isC ? makeStore(d, claudeClient: p) : makeStore(d, codexClient: p)
             let state = { @MainActor in isC ? store.claudeUsage : store.codexUsage }
             let old = Task { await store.refreshNow() }
             try await p.wait(1)
@@ -406,7 +444,7 @@ final class MonitorStoreTests: XCTestCase {
         let (d, key) = try makeDefaults()
         defer { d.removePersistentDomain(forName: key) }
         let p = PendingUsage()
-        let store = quotaStore(d, p, FixedUsage())
+        let store = makeStore(d, claudeClient: p)
         let poll = Task { await store.pollClaude() }
         try await p.wait(1)
         await store.pollClaude()
@@ -416,16 +454,15 @@ final class MonitorStoreTests: XCTestCase {
         XCTAssertEqual(store.claudeUsage, .idle)
     }
 
-    private func quotaStore(_ defaults: UserDefaults, _ c: any SubscriptionFetching, _ x: any SubscriptionFetching) -> MonitorStore {
-        MonitorStore(profileStore: ProfileStore(userDefaults: defaults), keychain: StubKeychain(),
-                     tokenProvider: StubTokenProvider(), claudeClient: c, codexClient: x,
-                     antigravityClient: makeUnconfiguredAntigravityClient(), discoveredProfilesProvider: { [] })
-    }
-
     func testNoProfileAndIndependentErrors() async throws {
         let (d, key) = try makeDefaults()
         defer { d.removePersistentDomain(forName: key) }
-        let store = quotaStore(d, FixedUsage(), FixedUsage(.failure(.unavailable)))
+        let store = makeStore(
+            d,
+            claudeClient: FixedUsage(.failure(.cliNotFound)),
+            codexClient: FixedUsage(.failure(.unavailable)),
+            discoveredProfilesProvider: { [] }
+        )
         await store.refreshNow()
         XCTAssertEqual(store.claudeUsage, .unconfigured)
         XCTAssertTrue(store.codexUsage.isFailed)
@@ -437,7 +474,7 @@ final class MonitorStoreTests: XCTestCase {
             let (d, key) = try makeDefaults()
             defer { d.removePersistentDomain(forName: key) }
             let p = PendingUsage()
-            let store = isC ? quotaStore(d, p, FixedUsage()) : quotaStore(d, FixedUsage(), p)
+            let store = isC ? makeStore(d, claudeClient: p) : makeStore(d, codexClient: p)
             let state = { @MainActor in isC ? store.claudeUsage : store.codexUsage }
             let fresh = SubscriptionUsage([UsageWindow("Week", used: 20, weekly: true)], at: .now)
             let first = Task { await store.refreshNow() }
@@ -474,7 +511,7 @@ final class MonitorStoreTests: XCTestCase {
         let (d, key) = try makeDefaults()
         defer { d.removePersistentDomain(forName: key) }
         let probe = TurnProbe()
-        let store = quotaStore(d, probe, FixedUsage())
+        let store = makeStore(d, claudeClient: probe)
         await store.refreshNow()
         XCTAssertTrue(store.claudeUsage.isFailed)
         await store.refreshClaudeUsage()
@@ -494,13 +531,7 @@ final class MonitorStoreTests: XCTestCase {
         let (defaults, suite) = try makeDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
 
-        let profile = Profile(
-            id: "gcloud:personal",
-            displayName: "personal",
-            projectID: "proj-1",
-            authMode: .gcloud(configurationName: "personal"),
-            isDiscovered: true
-        )
+        let profile = makeGCloudProfile()
         let profileStore = ProfileStore(userDefaults: defaults)
         profileStore.saveSettings(
             ProfileSettings(bigQueryTable: "proj-1.billing.export_v1"),
@@ -532,14 +563,11 @@ final class MonitorStoreTests: XCTestCase {
             )
         }
 
-        let store = MonitorStore(
+        let store = makeStore(
+            defaults,
             profileStore: profileStore,
-            keychain: StubKeychain(),
-            tokenProvider: StubTokenProvider(),
             billingClient: billingClient,
             computeClient: computeClient,
-            claudeClient: FixedUsage(), codexClient: FixedUsage(),
-            antigravityClient: makeUnconfiguredAntigravityClient(),
             discoveredProfilesProvider: { [profile] }
         )
 
@@ -759,17 +787,11 @@ final class MonitorStoreTests: XCTestCase {
         settings.automaticallyInstallUpdates = true
         profileStore.saveGlobalSettings(settings)
 
-        let store = MonitorStore(
+        let store = makeStore(
+            defaults,
             profileStore: profileStore,
-            keychain: StubKeychain(),
-            tokenProvider: StubTokenProvider(),
-            billingClient: StubBillingClient { _ in throw GCPAPIError.notFound("unused") },
-            computeClient: StubComputeClient { _ in throw GCPAPIError.notFound("unused") },
-            claudeClient: FixedUsage(), codexClient: FixedUsage(),
-            antigravityClient: makeUnconfiguredAntigravityClient(),
             updater: updater,
-            currentVersionProvider: { "0.1.0" },
-            discoveredProfilesProvider: { [] }
+            currentVersionProvider: { "0.1.0" }
         )
 
         let poll = Task { await store.pollForUpdates() }
@@ -809,7 +831,7 @@ final class MonitorStoreTests: XCTestCase {
         let (defaults, suite) = try makeDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
         let probe = TurnProbe()
-        let store = quotaStore(defaults, probe, FixedUsage())
+        let store = makeStore(defaults, claudeClient: probe)
 
         await store.refreshNow()
         XCTAssertTrue(store.claudeUsage.isFailed)
@@ -836,14 +858,10 @@ final class MonitorStoreTests: XCTestCase {
         let current = YearMonth.current()
         let billing = PendingBilling()
         let compute = PendingCompute()
-        let store = MonitorStore(
-            profileStore: ProfileStore(userDefaults: defaults),
-            keychain: StubKeychain(),
-            tokenProvider: StubTokenProvider(),
+        let store = makeStore(
+            defaults,
             billingClient: billing,
             computeClient: compute,
-            claudeClient: FixedUsage(), codexClient: FixedUsage(),
-            antigravityClient: makeUnconfiguredAntigravityClient(),
             discoveredProfilesProvider: { [profile] },
             currentMonthProvider: { current }
         )
@@ -894,13 +912,7 @@ final class MonitorStoreTests: XCTestCase {
         let currentMonth = YearMonth.current()
         let previousMonth = currentMonth.previous()
 
-        let profile = Profile(
-            id: "gcloud:personal",
-            displayName: "personal",
-            projectID: "proj-1",
-            authMode: .gcloud(configurationName: "personal"),
-            isDiscovered: true
-        )
+        let profile = makeGCloudProfile()
         let profileStore = ProfileStore(userDefaults: defaults)
         profileStore.saveSettings(
             ProfileSettings(bigQueryTable: "proj-1.billing.export_v1"),
@@ -930,14 +942,11 @@ final class MonitorStoreTests: XCTestCase {
             )
         }
 
-        let store = MonitorStore(
+        let store = makeStore(
+            defaults,
             profileStore: profileStore,
-            keychain: StubKeychain(),
-            tokenProvider: StubTokenProvider(),
             billingClient: billingClient,
             computeClient: computeClient,
-            claudeClient: FixedUsage(), codexClient: FixedUsage(),
-            antigravityClient: makeUnconfiguredAntigravityClient(),
             discoveredProfilesProvider: { [profile] }
         )
 
@@ -958,13 +967,7 @@ final class MonitorStoreTests: XCTestCase {
         let (defaults, suite) = try makeDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
 
-        let profile = Profile(
-            id: "gcloud:personal",
-            displayName: "personal",
-            projectID: "proj-1",
-            authMode: .gcloud(configurationName: "personal"),
-            isDiscovered: true
-        )
+        let profile = makeGCloudProfile()
         let profileStore = ProfileStore(userDefaults: defaults)
         profileStore.saveSettings(
             ProfileSettings(bigQueryTable: "proj-1.billing.export_v1"),
@@ -993,14 +996,11 @@ final class MonitorStoreTests: XCTestCase {
             )
         }
 
-        let store = MonitorStore(
+        let store = makeStore(
+            defaults,
             profileStore: profileStore,
-            keychain: StubKeychain(),
-            tokenProvider: StubTokenProvider(),
             billingClient: billingClient,
             computeClient: computeClient,
-            claudeClient: FixedUsage(), codexClient: FixedUsage(),
-            antigravityClient: makeUnconfiguredAntigravityClient(),
             discoveredProfilesProvider: { [profile] }
         )
 
@@ -1026,27 +1026,19 @@ final class MonitorStoreTests: XCTestCase {
         let (defaults, suite) = try makeDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
 
-        let profile = Profile(
-            id: "gcloud:personal",
-            displayName: "personal",
-            projectID: "proj-1",
-            authMode: .gcloud(configurationName: "personal"),
-            isDiscovered: true
-        )
+        let profile = makeGCloudProfile()
         let profileStore = ProfileStore(userDefaults: defaults)
         profileStore.saveSettings(
             ProfileSettings(bigQueryTable: "proj-1.billing.export_v1"),
             for: profile.id
         )
 
-        let store = MonitorStore(
+        let store = makeStore(
+            defaults,
             profileStore: profileStore,
-            keychain: StubKeychain(),
             tokenProvider: StubTokenProvider(result: .failure(AuthError.reauthRequired(configurationName: "personal"))),
             billingClient: StubBillingClient { _ in throw GCPAPIError.unauthorized },
             computeClient: StubComputeClient { _ in throw GCPAPIError.unauthorized },
-            claudeClient: FixedUsage(), codexClient: FixedUsage(),
-            antigravityClient: makeUnconfiguredAntigravityClient(),
             discoveredProfilesProvider: { [profile] }
         )
 
@@ -1064,13 +1056,7 @@ final class MonitorStoreTests: XCTestCase {
         let (defaults, suite) = try makeDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
 
-        let profile = Profile(
-            id: "gcloud:personal",
-            displayName: "personal",
-            projectID: "proj-1",
-            authMode: .gcloud(configurationName: "personal"),
-            isDiscovered: true
-        )
+        let profile = makeGCloudProfile()
         let profileStore = ProfileStore(userDefaults: defaults)
         let tokenProvider = StubTokenProvider(result: .success("ya29.expired"))
 
@@ -1100,14 +1086,12 @@ final class MonitorStoreTests: XCTestCase {
             )
         }
 
-        let store = MonitorStore(
+        let store = makeStore(
+            defaults,
             profileStore: profileStore,
-            keychain: StubKeychain(),
             tokenProvider: tokenProvider,
             billingClient: StubBillingClient { _ in throw GCPAPIError.unauthorized },
             computeClient: computeClient,
-            claudeClient: FixedUsage(), codexClient: FixedUsage(),
-            antigravityClient: makeUnconfiguredAntigravityClient(),
             discoveredProfilesProvider: { [profile] }
         )
 
@@ -1126,13 +1110,7 @@ final class MonitorStoreTests: XCTestCase {
         let (defaults, suite) = try makeDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
 
-        let profile = Profile(
-            id: "gcloud:personal",
-            displayName: "personal",
-            projectID: "proj-1",
-            authMode: .gcloud(configurationName: "personal"),
-            isDiscovered: true
-        )
+        let profile = makeGCloudProfile()
         let profileStore = ProfileStore(userDefaults: defaults)
         let discovered = try BigQueryTableReference(rawValue: "proj-1.billing.gcp_billing_export_v1_123456")
 
@@ -1160,14 +1138,11 @@ final class MonitorStoreTests: XCTestCase {
             )
         }
 
-        let store = MonitorStore(
+        let store = makeStore(
+            defaults,
             profileStore: profileStore,
-            keychain: StubKeychain(),
-            tokenProvider: StubTokenProvider(),
             billingClient: billingClient,
             computeClient: computeClient,
-            claudeClient: FixedUsage(), codexClient: FixedUsage(),
-            antigravityClient: makeUnconfiguredAntigravityClient(),
             discoveredProfilesProvider: { [profile] }
         )
 
@@ -1211,14 +1186,10 @@ final class MonitorStoreTests: XCTestCase {
         let billingClient = StubBillingClient(discoveredTable: nil) { month in
             makeBillingSnapshot(month)
         }
-        let store = MonitorStore(
-            profileStore: ProfileStore(userDefaults: defaults),
-            keychain: StubKeychain(),
-            tokenProvider: StubTokenProvider(),
+        let store = makeStore(
+            defaults,
             billingClient: billingClient,
             computeClient: makeEmptyComputeClient(),
-            claudeClient: FixedUsage(), codexClient: FixedUsage(),
-            antigravityClient: makeUnconfiguredAntigravityClient(),
             discoveredProfilesProvider: { [profile] }
         )
 
@@ -1244,14 +1215,10 @@ final class MonitorStoreTests: XCTestCase {
         ) { month in
             makeBillingSnapshot(month)
         }
-        let store = MonitorStore(
-            profileStore: ProfileStore(userDefaults: defaults),
-            keychain: StubKeychain(),
-            tokenProvider: StubTokenProvider(),
+        let store = makeStore(
+            defaults,
             billingClient: billingClient,
             computeClient: makeEmptyComputeClient(),
-            claudeClient: FixedUsage(), codexClient: FixedUsage(),
-            antigravityClient: makeUnconfiguredAntigravityClient(),
             discoveredProfilesProvider: { [profile] }
         )
 
@@ -1281,14 +1248,10 @@ final class MonitorStoreTests: XCTestCase {
             }
             return makeBillingSnapshot(month)
         }
-        let store = MonitorStore(
-            profileStore: ProfileStore(userDefaults: defaults),
-            keychain: StubKeychain(),
-            tokenProvider: StubTokenProvider(),
+        let store = makeStore(
+            defaults,
             billingClient: billingClient,
             computeClient: makeEmptyComputeClient(),
-            claudeClient: FixedUsage(), codexClient: FixedUsage(),
-            antigravityClient: makeUnconfiguredAntigravityClient(),
             discoveredProfilesProvider: { [profile] }
         )
 
@@ -1317,14 +1280,11 @@ final class MonitorStoreTests: XCTestCase {
         )
         profileStore.appendManualProfile(profile)
         profileStore.saveSettings(ProfileSettings(vmNamePrefix: "ghr-"), for: id)
-        let store = MonitorStore(
+        let store = makeStore(
+            defaults,
             profileStore: profileStore,
-            keychain: StubKeychain(),
-            tokenProvider: StubTokenProvider(),
             billingClient: StubBillingClient { month in makeBillingSnapshot(month) },
             computeClient: makeEmptyComputeClient(),
-            claudeClient: FixedUsage(), codexClient: FixedUsage(),
-            antigravityClient: makeUnconfiguredAntigravityClient(),
             discoveredProfilesProvider: { [] }
         )
 
@@ -1337,17 +1297,10 @@ final class MonitorStoreTests: XCTestCase {
         let (defaults, suite) = try makeDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
         let updater = StubUpdater(release: makeRelease())
-        let store = MonitorStore(
-            profileStore: ProfileStore(userDefaults: defaults),
-            keychain: StubKeychain(),
-            tokenProvider: StubTokenProvider(),
-            billingClient: StubBillingClient { _ in throw GCPAPIError.notFound("unused") },
-            computeClient: StubComputeClient { _ in throw GCPAPIError.notFound("unused") },
-            claudeClient: FixedUsage(), codexClient: FixedUsage(),
-            antigravityClient: makeUnconfiguredAntigravityClient(),
+        let store = makeStore(
+            defaults,
             updater: updater,
-            currentVersionProvider: { "0.1.0" },
-            discoveredProfilesProvider: { [] }
+            currentVersionProvider: { "0.1.0" }
         )
         await store.checkForUpdates(manual: true)
         let install = Task { await store.installAvailableUpdate() }
@@ -1375,14 +1328,11 @@ final class MonitorStoreTests: XCTestCase {
             }
             throw GCPAPIError.invalidRequest("Invalid GCP project ID")
         }
-        let store = MonitorStore(
+        let store = makeStore(
+            defaults,
             profileStore: profileStore,
-            keychain: StubKeychain(),
-            tokenProvider: StubTokenProvider(),
             billingClient: billingClient,
             computeClient: makeEmptyComputeClient(),
-            claudeClient: FixedUsage(), codexClient: FixedUsage(),
-            antigravityClient: makeUnconfiguredAntigravityClient(),
             discoveredProfilesProvider: { [profile] }
         )
 
@@ -1402,14 +1352,11 @@ final class MonitorStoreTests: XCTestCase {
         let billingClient = StubBillingClient { month in
             makeBillingSnapshot(month, total: month == currentMonth ? 14.32 : 9.50)
         }
-        let store = MonitorStore(
+        let store = makeStore(
+            defaults,
             profileStore: profileStore,
-            keychain: StubKeychain(),
-            tokenProvider: StubTokenProvider(),
             billingClient: billingClient,
             computeClient: makeEmptyComputeClient(),
-            claudeClient: FixedUsage(), codexClient: FixedUsage(),
-            antigravityClient: makeUnconfiguredAntigravityClient(),
             discoveredProfilesProvider: { [profile] }
         )
 
@@ -1443,14 +1390,11 @@ final class MonitorStoreTests: XCTestCase {
         let profile = makeGCloudProfile()
         let profileStore = ProfileStore(userDefaults: defaults)
         profileStore.saveSettings(ProfileSettings(bigQueryTable: "proj-1.billing.export_v1"), for: profile.id)
-        let store = MonitorStore(
+        let store = makeStore(
+            defaults,
             profileStore: profileStore,
-            keychain: StubKeychain(),
-            tokenProvider: StubTokenProvider(),
             billingClient: StubBillingClient { month in makeBillingSnapshot(month) },
             computeClient: makeEmptyComputeClient(),
-            claudeClient: FixedUsage(), codexClient: FixedUsage(),
-            antigravityClient: makeUnconfiguredAntigravityClient(),
             discoveredProfilesProvider: { [profile] },
             currentMonthProvider: { clock.month }
         )
@@ -1467,17 +1411,10 @@ final class MonitorStoreTests: XCTestCase {
         let (defaults, suite) = try makeDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
         let updater = StubUpdater(release: makeRelease())
-        let store = MonitorStore(
-            profileStore: ProfileStore(userDefaults: defaults),
-            keychain: StubKeychain(),
-            tokenProvider: StubTokenProvider(),
-            billingClient: StubBillingClient { _ in throw GCPAPIError.notFound("unused") },
-            computeClient: StubComputeClient { _ in throw GCPAPIError.notFound("unused") },
-            claudeClient: FixedUsage(), codexClient: FixedUsage(),
-            antigravityClient: makeUnconfiguredAntigravityClient(),
+        let store = makeStore(
+            defaults,
             updater: updater,
-            currentVersionProvider: { "0.1.0" },
-            discoveredProfilesProvider: { [] }
+            currentVersionProvider: { "0.1.0" }
         )
         await store.checkForUpdates(manual: true)
         await updater.setHoldChecks(true)
@@ -1548,13 +1485,11 @@ final class MonitorStoreTests: XCTestCase {
             makeAntigravitySnapshot(fiveHour: 0.79, weekly: 0.68, fetchedAt: now)
         }
 
-        let store = MonitorStore(
+        let store = makeStore(
+            defaults,
             profileStore: profileStore,
-            keychain: StubKeychain(),
-            tokenProvider: StubTokenProvider(),
             billingClient: billingClient,
             computeClient: computeClient,
-            claudeClient: FixedUsage(), codexClient: FixedUsage(),
             antigravityClient: antigravityClient,
             discoveredProfilesProvider: { [profile] }
         )
@@ -1590,13 +1525,11 @@ final class MonitorStoreTests: XCTestCase {
             for: profile.id
         )
 
-        let store = MonitorStore(
+        let store = makeStore(
+            defaults,
             profileStore: profileStore,
-            keychain: StubKeychain(),
-            tokenProvider: StubTokenProvider(),
             billingClient: StubBillingClient { month in makeBillingSnapshot(month, total: 0.01) },
             computeClient: makeEmptyComputeClient(),
-            claudeClient: FixedUsage(), codexClient: FixedUsage(),
             antigravityClient: StubAntigravityClient { now in
                 makeAntigravitySnapshot(fiveHour: 0.79, weekly: 0.68, fetchedAt: now)
             },
@@ -1622,13 +1555,11 @@ final class MonitorStoreTests: XCTestCase {
             for: profile.id
         )
 
-        let store = MonitorStore(
+        let store = makeStore(
+            defaults,
             profileStore: profileStore,
-            keychain: StubKeychain(),
-            tokenProvider: StubTokenProvider(),
             billingClient: StubBillingClient { month in makeBillingSnapshot(month, total: 0.0) },
             computeClient: makeEmptyComputeClient(),
-            claudeClient: FixedUsage(), codexClient: FixedUsage(),
             antigravityClient: StubAntigravityClient { _ in throw AntigravityUsageError.cliNotFound },
             discoveredProfilesProvider: { [profile] }
         )
@@ -1654,13 +1585,11 @@ final class MonitorStoreTests: XCTestCase {
         let antigravityClient = StubAntigravityClient { now in
             makeAntigravitySnapshot(fiveHour: 0.79, weekly: 0.68, fetchedAt: now)
         }
-        let store = MonitorStore(
+        let store = makeStore(
+            defaults,
             profileStore: profileStore,
-            keychain: StubKeychain(),
-            tokenProvider: StubTokenProvider(),
             billingClient: StubBillingClient { month in makeBillingSnapshot(month, total: 0.0) },
             computeClient: makeEmptyComputeClient(),
-            claudeClient: FixedUsage(), codexClient: FixedUsage(),
             antigravityClient: antigravityClient,
             discoveredProfilesProvider: { [profile] }
         )
@@ -1683,13 +1612,10 @@ final class MonitorStoreTests: XCTestCase {
         let (defaults, suite) = try makeDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
 
-        let store = MonitorStore(
-            profileStore: ProfileStore(userDefaults: defaults),
-            keychain: StubKeychain(),
-            tokenProvider: StubTokenProvider(),
+        let store = makeStore(
+            defaults,
             billingClient: StubBillingClient { month in makeBillingSnapshot(month) },
             computeClient: makeEmptyComputeClient(),
-            claudeClient: FixedUsage(), codexClient: FixedUsage(),
             antigravityClient: StubAntigravityClient { now in
                 makeAntigravitySnapshot(fiveHour: 0.79, weekly: 0.68, fetchedAt: now)
             },
@@ -1710,13 +1636,10 @@ final class MonitorStoreTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suite) }
 
         let client = StubAntigravityClient { _ in throw AntigravityUsageError.cliNotFound }
-        let store = MonitorStore(
-            profileStore: ProfileStore(userDefaults: defaults),
-            keychain: StubKeychain(),
-            tokenProvider: StubTokenProvider(),
+        let store = makeStore(
+            defaults,
             billingClient: StubBillingClient { month in makeBillingSnapshot(month) },
             computeClient: makeEmptyComputeClient(),
-            claudeClient: FixedUsage(), codexClient: FixedUsage(),
             antigravityClient: client,
             discoveredProfilesProvider: { [] }
         )
@@ -1750,13 +1673,10 @@ final class MonitorStoreTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suite) }
 
         let client = ControllableAntigravityClient()
-        let store = MonitorStore(
-            profileStore: ProfileStore(userDefaults: defaults),
-            keychain: StubKeychain(),
-            tokenProvider: StubTokenProvider(),
+        let store = makeStore(
+            defaults,
             billingClient: StubBillingClient { month in makeBillingSnapshot(month) },
             computeClient: makeEmptyComputeClient(),
-            claudeClient: FixedUsage(), codexClient: FixedUsage(),
             antigravityClient: client,
             discoveredProfilesProvider: { [] }
         )
@@ -1790,13 +1710,10 @@ final class MonitorStoreTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suite) }
 
         let client = ControllableAntigravityClient()
-        let store = MonitorStore(
-            profileStore: ProfileStore(userDefaults: defaults),
-            keychain: StubKeychain(),
-            tokenProvider: StubTokenProvider(),
+        let store = makeStore(
+            defaults,
             billingClient: StubBillingClient { month in makeBillingSnapshot(month) },
             computeClient: makeEmptyComputeClient(),
-            claudeClient: FixedUsage(), codexClient: FixedUsage(),
             antigravityClient: client,
             discoveredProfilesProvider: { [] }
         )
