@@ -270,26 +270,28 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
         let oneTimeBalance = try await oneTimeBalanceTask
         let aggregate = BillingAggregate(rows: rows)
 
-        let creditItems: [CreditItem]
+        let fetchedCreditItems: [CreditItem]?
         if abs(aggregate.creditsTotal) > 0.0001 {
-            creditItems = (try? await fetchMonthlyCreditItemsWithFallback(
+            fetchedCreditItems = try? await fetchMonthlyCreditItemsWithFallback(
                 encodedProject: encodedProject,
                 tableReference: tableReference,
                 month: month,
                 accessToken: accessToken
-            )) ?? []
+            )
         } else {
-            creditItems = []
+            fetchedCreditItems = []
         }
 
         let resolvedBalance: CreditBalance?
         switch creditGrant {
         case .monthly(let amount):
-            let promoSumUSD = creditItems
-                .filter { $0.type.uppercased() == "PROMOTION" }
-                .reduce(0.0) { $0 + $1.amountUSD }
-            let usedUSD = promoSumUSD < 0 ? -promoSumUSD : max(0.0, -aggregate.creditsTotalUSD)
-            resolvedBalance = CreditBalance(grant: .monthly(amount: amount), creditsUsed: usedUSD)
+            resolvedBalance = fetchedCreditItems.map { items in
+                let promotionsUSD = items
+                    .filter { $0.type.uppercased() == "PROMOTION" }
+                    .reduce(0.0) { $0 + $1.amountUSD }
+                let creditsUSD = promotionsUSD < 0 ? promotionsUSD : aggregate.creditsTotalUSD
+                return CreditBalance(grant: .monthly(amount: amount), creditsUsed: max(0.0, -creditsUSD))
+            }
         case .oneTime, .none:
             resolvedBalance = oneTimeBalance
         }
@@ -300,7 +302,7 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
             grossCost: aggregate.grossCost,
             creditsTotal: aggregate.creditsTotal,
             totalNetCost: aggregate.totalNetCost,
-            creditItems: creditItems,
+            creditItems: fetchedCreditItems ?? [],
             creditBalance: resolvedBalance,
             projects: aggregate.projects,
             services: aggregate.services,

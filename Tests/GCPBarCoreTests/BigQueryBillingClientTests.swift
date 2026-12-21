@@ -423,6 +423,84 @@ final class BigQueryBillingClientTests: XCTestCase {
         XCTAssertEqual(balance.remainingAmount, 20.0, accuracy: 0.001)
     }
 
+    private func billingStub(
+        credits: Double = -240,
+        creditItems: Result<HTTPResponse, any Error>
+    ) -> StubHTTPClient {
+        let monthlyJSON = """
+        {"jobComplete":true,"rows":[{"f":[{"v":"proj-a"},{"v":"Alpha"},{"v":"Compute Engine"},{"v":"CZK"},\
+        {"v":"300"},{"v":"\(credits)"},{"v":"\(300 + credits)"},{"v":"60"},{"v":"seconds"},{"v":"\(credits / 24)"}]}]}
+        """
+        return StubHTTPClient { request in
+            let body = String(data: request.httpBody ?? Data(), encoding: .utf8) ?? ""
+            if body.contains("credit_type") {
+                return try creditItems.get()
+            }
+            if body.contains("@grant_start") {
+                return HTTPResponse(statusCode: 200, data: Data(#"{"jobComplete":true,"rows":[{"f":[{"v":"-12.5"}]}]}"#.utf8))
+            }
+            return HTTPResponse(statusCode: 200, data: Data(monthlyJSON.utf8))
+        }
+    }
+
+    private func fetchBilling(
+        _ http: StubHTTPClient,
+        creditGrant: CreditGrantConfig?
+    ) async throws -> BillingSnapshot {
+        try await BigQueryBillingClient(httpClient: http).fetchMonthlyBilling(
+            tableReference: try BigQueryTableReference(rawValue: "p.d.t"),
+            queryProjectID: "p",
+            month: try XCTUnwrap(YearMonth(isoString: "2026-11")),
+            creditGrant: creditGrant,
+            accessToken: "t"
+        )
+    }
+
+    func testMonthlyBalanceIsHiddenWhenCreditItemsFail() async throws {
+        let snapshot = try await fetchBilling(
+            billingStub(creditItems: status(500, "down")),
+            creditGrant: .monthly(amount: 30)
+        )
+
+        XCTAssertNil(snapshot.creditBalance)
+        XCTAssertEqual(snapshot.creditItems, [])
+        XCTAssertEqual(snapshot.grossCost, 300, accuracy: 0.001)
+        XCTAssertEqual(snapshot.creditsTotal, -240, accuracy: 0.001)
+        XCTAssertEqual(snapshot.totalNetCost, 60, accuracy: 0.001)
+    }
+
+    func testMonthlyBalanceFallsBackToAllCreditsWithoutPromotions() async throws {
+        let discount = #"{"jobComplete":true,"rows":[{"f":[{"v":"Sustained use"},{"v":"SUSTAINED_USAGE_DISCOUNT"},{"v":"-240"},{"v":"-10"}]}]}"#
+        let snapshot = try await fetchBilling(
+            billingStub(creditItems: status(200, discount)),
+            creditGrant: .monthly(amount: 30)
+        )
+
+        XCTAssertEqual(snapshot.creditItems.count, 1)
+        XCTAssertEqual(snapshot.creditBalance, CreditBalance(grant: .monthly(amount: 30), creditsUsed: 10))
+    }
+
+    func testMonthWithoutCreditsShowsFullMonthlyBalanceWithoutCreditItemsQuery() async throws {
+        let http = billingStub(credits: 0, creditItems: status(500, "down"))
+        let snapshot = try await fetchBilling(http, creditGrant: .monthly(amount: 30))
+
+        XCTAssertEqual(snapshot.creditBalance?.remainingAmount, 30)
+        let requests = await http.requests
+        XCTAssertEqual(requests.count, 1)
+    }
+
+    func testCreditItemsFailureLeavesOtherGrantsUnchanged() async throws {
+        let http = billingStub(creditItems: status(500, "down"))
+        let oneTime = CreditGrantConfig.oneTime(amount: 300, startDate: "2026-10-01")
+
+        let withOneTime = try await fetchBilling(http, creditGrant: oneTime)
+        XCTAssertEqual(withOneTime.creditBalance, CreditBalance(grant: oneTime, creditsUsed: 12.5))
+
+        let withoutGrant = try await fetchBilling(http, creditGrant: nil)
+        XCTAssertNil(withoutGrant.creditBalance)
+        XCTAssertEqual(withoutGrant.totalNetCost, 60, accuracy: 0.001)
+    }
+
     func testOneTimeUSDCreditGrantQueryConvertsUsingCurrencyConversionRate() async throws {
         let monthlyJSON = """
         {
