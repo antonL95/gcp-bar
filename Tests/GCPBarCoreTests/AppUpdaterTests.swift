@@ -16,26 +16,80 @@ private actor UpdaterStubHTTPClient: HTTPClient {
     }
 }
 
+private enum ProcessOutcome: Sendable {
+    case output(ProcessOutput)
+    case error(any Error)
+}
+
+private struct StubProcessError: Error, Equatable, Sendable {
+    let label: String
+}
+
 private actor RecordingProcessRunner: ProcessRunning {
+    private let attachOutcome: ProcessOutcome
+    private let codesignOutcome: ProcessOutcome
+    private let detachOutcome: ProcessOutcome
+    private let createsAppOnAttach: Bool
     private(set) var calls: [(executable: String, arguments: [String])] = []
     private(set) var codesignArguments: [String]?
+    private(set) var detachMountPointExisted: [Bool] = []
+
+    init(
+        attachOutcome: ProcessOutcome = .output(ProcessOutput(exitCode: 0, stdout: "", stderr: "")),
+        codesignOutcome: ProcessOutcome = .output(ProcessOutput(exitCode: 1, stdout: "", stderr: "requirement not satisfied")),
+        detachOutcome: ProcessOutcome = .output(ProcessOutput(exitCode: 0, stdout: "", stderr: "")),
+        createsAppOnAttach: Bool = true
+    ) {
+        self.attachOutcome = attachOutcome
+        self.codesignOutcome = codesignOutcome
+        self.detachOutcome = detachOutcome
+        self.createsAppOnAttach = createsAppOnAttach
+    }
 
     var callCount: Int { calls.count }
+    var detachCallCount: Int {
+        calls.filter { $0.executable == "/usr/bin/hdiutil" && $0.arguments.first == "detach" }.count
+    }
 
     func run(executableURL: URL, arguments: [String]) async throws -> ProcessOutput {
         calls.append((executableURL.path, arguments))
         switch executableURL.lastPathComponent {
         case "hdiutil":
-            if arguments.first == "attach",
-               let index = arguments.firstIndex(of: "-mountpoint"),
-               index + 1 < arguments.count {
-                let app = URL(fileURLWithPath: arguments[index + 1]).appendingPathComponent("GCPBar.app")
-                try FileManager.default.createDirectory(at: app, withIntermediateDirectories: true)
+            if arguments.first == "attach" {
+                switch attachOutcome {
+                case .output(let output):
+                    if output.exitCode == 0,
+                       createsAppOnAttach,
+                       let index = arguments.firstIndex(of: "-mountpoint"),
+                       index + 1 < arguments.count {
+                        let app = URL(fileURLWithPath: arguments[index + 1]).appendingPathComponent("GCPBar.app")
+                        try FileManager.default.createDirectory(at: app, withIntermediateDirectories: true)
+                    }
+                    return output
+                case .error(let error):
+                    throw error
+                }
+            }
+            if arguments.first == "detach" {
+                if arguments.count > 1 {
+                    detachMountPointExisted.append(FileManager.default.fileExists(atPath: arguments[1]))
+                }
+                switch detachOutcome {
+                case .output(let output):
+                    return output
+                case .error(let error):
+                    throw error
+                }
             }
             return ProcessOutput(exitCode: 0, stdout: "", stderr: "")
         case "codesign":
             codesignArguments = arguments
-            return ProcessOutput(exitCode: 1, stdout: "", stderr: "requirement not satisfied")
+            switch codesignOutcome {
+            case .output(let output):
+                return output
+            case .error(let error):
+                throw error
+            }
         default:
             return ProcessOutput(exitCode: 0, stdout: "", stderr: "")
         }
@@ -55,6 +109,24 @@ private func makeInstallableRelease() -> ReleaseInfo {
 
 private func makeTargetAppURL() -> URL {
     URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("GCPBar.app")
+}
+
+private func makeValidDownloadHTTPClient() -> UpdaterStubHTTPClient {
+    let dmgBytes = Data("dmg-bytes".utf8)
+    let checksum = SHA256.hash(data: dmgBytes).map { String(format: "%02x", $0) }.joined()
+    return UpdaterStubHTTPClient { request in
+        if request.url?.absoluteString.hasSuffix(".sha256") == true {
+            return HTTPResponse(statusCode: 200, data: Data("\(checksum)  GCPBar-v0.2.0.dmg\n".utf8))
+        }
+        return HTTPResponse(statusCode: 200, data: dmgBytes)
+    }
+}
+
+private func makeTemporaryDirectory() throws -> URL {
+    let dir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("gcpbar-updater-test-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    return dir
 }
 
 final class AppUpdaterTests: XCTestCase {
@@ -227,5 +299,144 @@ final class AppUpdaterTests: XCTestCase {
             ["--verify", "--strict", "-R", "=anchor apple generic and certificate leaf[subject.OU] = \"ABCDE12345\""]
         )
         XCTAssertEqual(arguments.last.map { URL(fileURLWithPath: $0).lastPathComponent }, "GCPBar.app")
+    }
+
+    func testFailedSignatureDetachesAndCleansUp() async throws {
+        let tempRoot = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let runner = RecordingProcessRunner(
+            codesignOutcome: .output(ProcessOutput(exitCode: 1, stdout: "", stderr: "bad signature")),
+            detachOutcome: .error(StubProcessError(label: "detach-failed"))
+        )
+        let updater = AppUpdater(
+            httpClient: makeValidDownloadHTTPClient(),
+            processRunner: runner,
+            teamIdentifierProvider: { "ABCDE12345" },
+            temporaryDirectory: tempRoot
+        )
+
+        do {
+            try await updater.downloadAndInstall(release: makeInstallableRelease(), targetAppURL: makeTargetAppURL())
+            XCTFail("Expected signatureVerificationFailed")
+        } catch AppUpdaterError.signatureVerificationFailed {
+        }
+
+        let detachCount = await runner.detachCallCount
+        let mountPointExisted = await runner.detachMountPointExisted
+        XCTAssertEqual(detachCount, 1)
+        XCTAssertEqual(mountPointExisted, [true])
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: tempRoot.path).isEmpty)
+    }
+
+    func testCodesignLaunchErrorDetachesAndCleansUp() async throws {
+        let tempRoot = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let expected = StubProcessError(label: "codesign-launch")
+        let runner = RecordingProcessRunner(
+            codesignOutcome: .error(expected),
+            detachOutcome: .error(StubProcessError(label: "detach-failed"))
+        )
+        let updater = AppUpdater(
+            httpClient: makeValidDownloadHTTPClient(),
+            processRunner: runner,
+            teamIdentifierProvider: { "ABCDE12345" },
+            temporaryDirectory: tempRoot
+        )
+
+        do {
+            try await updater.downloadAndInstall(release: makeInstallableRelease(), targetAppURL: makeTargetAppURL())
+            XCTFail("Expected StubProcessError")
+        } catch let error as StubProcessError {
+            XCTAssertEqual(error, expected)
+        }
+
+        let detachCount = await runner.detachCallCount
+        let mountPointExisted = await runner.detachMountPointExisted
+        XCTAssertEqual(detachCount, 1)
+        XCTAssertEqual(mountPointExisted, [true])
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: tempRoot.path).isEmpty)
+    }
+
+    func testMissingAppDetachesAndCleansUp() async throws {
+        let tempRoot = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let runner = RecordingProcessRunner(createsAppOnAttach: false)
+        let updater = AppUpdater(
+            httpClient: makeValidDownloadHTTPClient(),
+            processRunner: runner,
+            teamIdentifierProvider: { "ABCDE12345" },
+            temporaryDirectory: tempRoot
+        )
+
+        do {
+            try await updater.downloadAndInstall(release: makeInstallableRelease(), targetAppURL: makeTargetAppURL())
+            XCTFail("Expected appNotFoundInDMG")
+        } catch AppUpdaterError.appNotFoundInDMG {
+        }
+
+        let detachCount = await runner.detachCallCount
+        let mountPointExisted = await runner.detachMountPointExisted
+        XCTAssertEqual(detachCount, 1)
+        XCTAssertEqual(mountPointExisted, [true])
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: tempRoot.path).isEmpty)
+    }
+
+    func testRejectedAttachCleansUp() async throws {
+        let tempRoot = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let runner = RecordingProcessRunner(
+            attachOutcome: .output(ProcessOutput(exitCode: 1, stdout: "", stderr: "attach failed"))
+        )
+        let updater = AppUpdater(
+            httpClient: makeValidDownloadHTTPClient(),
+            processRunner: runner,
+            teamIdentifierProvider: { "ABCDE12345" },
+            temporaryDirectory: tempRoot
+        )
+
+        do {
+            try await updater.downloadAndInstall(release: makeInstallableRelease(), targetAppURL: makeTargetAppURL())
+            XCTFail("Expected mountFailed")
+        } catch AppUpdaterError.mountFailed(let detail) {
+            XCTAssertEqual(detail, "attach failed")
+        }
+
+        let detachCount = await runner.detachCallCount
+        XCTAssertEqual(detachCount, 0)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: tempRoot.path).isEmpty)
+    }
+
+    func testAttachErrorStillTriesToDetach() async throws {
+        let tempRoot = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let expected = StubProcessError(label: "attach-timeout")
+        let runner = RecordingProcessRunner(
+            attachOutcome: .error(expected),
+            detachOutcome: .error(StubProcessError(label: "detach-failed"))
+        )
+        let updater = AppUpdater(
+            httpClient: makeValidDownloadHTTPClient(),
+            processRunner: runner,
+            teamIdentifierProvider: { "ABCDE12345" },
+            temporaryDirectory: tempRoot
+        )
+
+        do {
+            try await updater.downloadAndInstall(release: makeInstallableRelease(), targetAppURL: makeTargetAppURL())
+            XCTFail("Expected StubProcessError")
+        } catch let error as StubProcessError {
+            XCTAssertEqual(error, expected)
+        }
+
+        let detachCount = await runner.detachCallCount
+        let mountPointExisted = await runner.detachMountPointExisted
+        XCTAssertEqual(detachCount, 1)
+        XCTAssertEqual(mountPointExisted, [true])
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: tempRoot.path).isEmpty)
     }
 }
