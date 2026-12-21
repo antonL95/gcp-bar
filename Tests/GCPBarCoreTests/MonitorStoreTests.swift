@@ -88,6 +88,7 @@ private actor StubComputeClient: ComputeEngineFetching {
 private actor StubUpdater: AppUpdating {
     let release: ReleaseInfo
     private(set) var installStarted = false
+    private(set) var installWasCancelledOnResume: Bool?
     private var installContinuation: CheckedContinuation<Void, Error>?
 
     private var holdChecks = false
@@ -120,10 +121,24 @@ private actor StubUpdater: AppUpdating {
         }
     }
 
+    func waitForInstallStart() async throws {
+        let deadline = ContinuousClock.now + .seconds(3)
+        while !installStarted {
+            guard ContinuousClock.now < deadline else { throw UsageFailure.timedOut }
+            await Task.yield()
+        }
+    }
+
     func downloadAndInstall(release: ReleaseInfo, targetAppURL: URL) async throws {
         installStarted = true
-        try await withCheckedThrowingContinuation { continuation in
-            installContinuation = continuation
+        do {
+            try await withCheckedThrowingContinuation { continuation in
+                installContinuation = continuation
+            }
+            installWasCancelledOnResume = Task.isCancelled
+        } catch {
+            installWasCancelledOnResume = Task.isCancelled
+            throw error
         }
     }
 
@@ -705,6 +720,83 @@ final class MonitorStoreTests: XCTestCase {
         } else {
             XCTFail("Expected currentMonthCompute to be loaded")
         }
+    }
+
+    func testCancelledPollStillDeliversBilling() async throws {
+        let (defaults, suite) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let months = PendingMonths(defaults: defaults, profiles: [makeGCloudProfile()])
+        let store = months.store
+
+        let poll = Task { await store.pollBilling() }
+        try await months.billing.wait(1)
+        poll.cancel()
+        await months.billing.finish(0, .success(makeBillingSnapshot(months.current, total: 12)))
+        await poll.value
+
+        if case .loaded(let billing) = store.currentMonthBilling {
+            XCTAssertEqual(billing.totalNetCost, 12)
+        } else {
+            XCTFail("Expected currentMonthBilling to be loaded")
+        }
+    }
+
+    func testCancelledUpdatePollKeepsInstalling() async throws {
+        let (defaults, suite) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let release = makeRelease()
+        let updater = StubUpdater(release: release)
+        let profileStore = ProfileStore(userDefaults: defaults)
+        var settings = GlobalSettings()
+        settings.automaticallyCheckForUpdates = true
+        settings.automaticallyInstallUpdates = true
+        profileStore.saveGlobalSettings(settings)
+
+        let store = MonitorStore(
+            profileStore: profileStore,
+            keychain: StubKeychain(),
+            tokenProvider: StubTokenProvider(),
+            billingClient: StubBillingClient { _ in throw GCPAPIError.notFound("unused") },
+            computeClient: StubComputeClient { _ in throw GCPAPIError.notFound("unused") },
+            claudeClient: FixedUsage(), codexClient: FixedUsage(),
+            antigravityClient: makeUnconfiguredAntigravityClient(),
+            updater: updater,
+            currentVersionProvider: { "0.1.0" },
+            discoveredProfilesProvider: { [] }
+        )
+
+        let poll = Task { await store.pollForUpdates() }
+        try await updater.waitForInstallStart()
+        XCTAssertEqual(store.updateState, .installing(release))
+
+        poll.cancel()
+        await Task.yield()
+        XCTAssertEqual(store.updateState, .installing(release))
+
+        await updater.finishInstall(throwing: URLError(.timedOut))
+        await poll.value
+
+        let wasCancelled = await updater.installWasCancelledOnResume
+        XCTAssertEqual(wasCancelled, false)
+    }
+
+    func testBillingPollSkipsWhileRefreshing() async throws {
+        let (defaults, suite) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let months = PendingMonths(defaults: defaults, profiles: [makeGCloudProfile()])
+        let store = months.store
+
+        let refresh = Task { await store.refreshNow() }
+        try await months.wait(1)
+
+        await store.pollBilling()
+
+        await months.finish(0, month: months.current)
+        await refresh.value
+
+        let fetchedCount = await months.billing.fetchedTables.count
+        XCTAssertEqual(fetchedCount, 1)
     }
 
     func testSelectingPastMonthKeepsMenuBarPinnedToCurrentMonth() async throws {

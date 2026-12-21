@@ -537,6 +537,13 @@ public final class MonitorStore: ObservableObject {
         }.value
     }
 
+    func pollForUpdates() async {
+        guard !Task.isCancelled else { return }
+        await Task {
+            await checkForUpdates(manual: false)
+        }.value
+    }
+
     public func startPolling() {
         stopPolling()
         let bqInterval = max(1, globalSettings.bigQueryRefreshMinutes)
@@ -547,7 +554,7 @@ public final class MonitorStore: ObservableObject {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: UInt64(bqInterval) * 60 * 1_000_000_000)
                 if Task.isCancelled { break }
-                await self?.refreshCurrentMonth(includeBilling: true, includeCompute: false)
+                await self?.pollBilling()
             }
         }
 
@@ -555,7 +562,7 @@ public final class MonitorStore: ObservableObject {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: UInt64(computeInterval) * 60 * 1_000_000_000)
                 if Task.isCancelled { break }
-                await self?.refreshCurrentMonth(includeBilling: false, includeCompute: true)
+                await self?.pollCompute()
             }
         }
 
@@ -581,11 +588,11 @@ public final class MonitorStore: ObservableObject {
             updatePollingTask = Task { [weak self] in
                 try? await Task.sleep(nanoseconds: 10 * 1_000_000_000)
                 if Task.isCancelled { return }
-                await self?.checkForUpdates(manual: false)
+                await self?.pollForUpdates()
                 while !Task.isCancelled {
                     try? await Task.sleep(nanoseconds: 12 * 3600 * 1_000_000_000)
                     if Task.isCancelled { break }
-                    await self?.checkForUpdates(manual: false)
+                    await self?.pollForUpdates()
                 }
             }
         }
