@@ -156,6 +156,32 @@ final class AppUpdaterTests: XCTestCase {
         XCTAssertEqual(runs, 0)
     }
 
+    func testInstallRefusesWhenFolderIsNotWritable() async throws {
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("gcpbar-readonly-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folder.path)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path)
+            try? FileManager.default.removeItem(at: folder)
+        }
+
+        let http = UpdaterStubHTTPClient { _ in HTTPResponse(statusCode: 200, data: Data()) }
+        let runner = RecordingProcessRunner()
+        let updater = AppUpdater(httpClient: http, processRunner: runner, teamIdentifierProvider: { "ABCDE12345" })
+        let targetAppURL = folder.appendingPathComponent("GCPBar.app")
+
+        do {
+            try await updater.downloadAndInstall(release: makeInstallableRelease(), targetAppURL: targetAppURL)
+            XCTFail("Expected installLocationNotWritable")
+        } catch AppUpdaterError.installLocationNotWritable {
+        }
+        let requested = await http.requestedURLs
+        let runs = await runner.callCount
+        XCTAssertTrue(requested.isEmpty)
+        XCTAssertEqual(runs, 0)
+    }
+
     func testInstallFailsClosedWhenChecksumUnavailable() async throws {
         let http = UpdaterStubHTTPClient { request in
             if request.url?.absoluteString.hasSuffix(".sha256") == true {

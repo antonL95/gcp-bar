@@ -75,6 +75,7 @@ public enum AppUpdaterError: Error, LocalizedError, Sendable {
     case appNotFoundInDMG
     case signatureVerificationFailed
     case notRunningFromAppBundle
+    case installLocationNotWritable
 
     public var errorDescription: String? {
         switch self {
@@ -96,6 +97,8 @@ public enum AppUpdaterError: Error, LocalizedError, Sendable {
             return "Update failed macOS code signature verification."
         case .notRunningFromAppBundle:
             return "In-app install requires running from GCPBar.app."
+        case .installLocationNotWritable:
+            return "GCPBar cannot replace itself in this folder. Move it to a folder you can write to, or install the update manually."
         }
     }
 }
@@ -214,6 +217,9 @@ public struct AppUpdater: AppUpdating {
         }
         guard let teamIdentifier = teamIdentifierProvider() else {
             throw AppUpdaterError.unsignedRunningApp
+        }
+        guard FileManager.default.isWritableFile(atPath: targetAppURL.deletingLastPathComponent().path) else {
+            throw AppUpdaterError.installLocationNotWritable
         }
 
         var shaRequest = URLRequest(url: release.sha256URL)
