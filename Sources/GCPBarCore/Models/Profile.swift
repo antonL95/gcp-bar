@@ -121,6 +121,23 @@ public struct GlobalSettings: Hashable, Codable, Sendable {
         self.automaticallyInstallUpdates = automaticallyInstallUpdates
     }
 
+    public func normalized() -> GlobalSettings {
+        var settings = self
+        settings.customGCloudPath = Self.normalizedPath(customGCloudPath)
+        settings.customAgyPath = Self.normalizedPath(customAgyPath)
+        settings.customClaudePath = Self.normalizedPath(customClaudePath)
+        settings.customCodexPath = Self.normalizedPath(customCodexPath)
+        settings.automaticallyInstallUpdates = automaticallyCheckForUpdates && automaticallyInstallUpdates
+        return settings
+    }
+
+    private static func normalizedPath(_ path: String?) -> String? {
+        guard let trimmed = path?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         bigQueryRefreshMinutes = try container.decodeIfPresent(Int.self, forKey: .bigQueryRefreshMinutes) ?? 15

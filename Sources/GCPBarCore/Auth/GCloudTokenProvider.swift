@@ -12,22 +12,21 @@ public struct GCloudTokenProvider: Sendable {
         self.executablePathProvider = executablePathProvider
     }
 
-    public static func resolveGCloudPath(customPath: String?) -> String? {
-        let fileManager = FileManager.default
+    public static func resolveGCloudPath(
+        customPath: String?,
+        executable: (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) }
+    ) -> String? {
         var candidates: [String] = []
-        if let customPath, !customPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            candidates.append(customPath.trimmingCharacters(in: .whitespacesAndNewlines))
+        if let trimmed = customPath?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+            candidates.append((trimmed as NSString).expandingTildeInPath)
         }
         candidates.append(contentsOf: [
             "/opt/homebrew/bin/gcloud",
             "/usr/local/bin/gcloud",
-            fileManager.homeDirectoryForCurrentUser.appendingPathComponent("google-cloud-sdk/bin/gcloud").path
+            FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("google-cloud-sdk/bin/gcloud").path
         ])
 
-        for path in candidates where fileManager.isExecutableFile(atPath: path) {
-            return path
-        }
-        return nil
+        return candidates.first(where: executable)
     }
 
     public func accessToken(forConfiguration configurationName: String) async throws -> String {
