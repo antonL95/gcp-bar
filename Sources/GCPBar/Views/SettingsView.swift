@@ -11,15 +11,7 @@ struct SettingsView: View {
     let onModalPresentationChanged: (Bool) -> Void
 
     @State private var draft = ProfileSettingsDraft(ProfileSettings())
-    @State private var bigQueryRefreshMinutes = 15
-    @State private var computeRefreshMinutes = 5
-    @State private var antigravityRefreshMinutes = 5
-    @State private var customGCloudPath = ""
-    @State private var customAgyPath = ""
-    @State private var customClaudePath = ""
-    @State private var customCodexPath = ""
-    @State private var automaticallyCheckForUpdates = true
-    @State private var automaticallyInstallUpdates = false
+    @State private var globalDraft = GlobalSettings()
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
     @State private var feedback: SettingsFeedback?
 
@@ -47,9 +39,9 @@ struct SettingsView: View {
                 .padding(.horizontal, 14)
                 .padding(.bottom, 12)
         }
-        .onAppear(perform: syncFromStore)
+        .onAppear(perform: loadFromStore)
         .onChange(of: store.activeProfileID) { _ in
-            syncFromStore()
+            loadProfileDraft()
         }
         .onChange(of: selectedTab) { _ in
             feedback = nil
@@ -236,8 +228,8 @@ struct SettingsView: View {
                     .font(.caption)
                 Spacer()
                 Stepper(
-                    "\(bigQueryRefreshMinutes) min",
-                    value: $bigQueryRefreshMinutes,
+                    "\(globalDraft.bigQueryRefreshMinutes) min",
+                    value: $globalDraft.bigQueryRefreshMinutes,
                     in: 5...120,
                     step: 5
                 )
@@ -251,8 +243,8 @@ struct SettingsView: View {
                     .font(.caption)
                 Spacer()
                 Stepper(
-                    "\(computeRefreshMinutes) min",
-                    value: $computeRefreshMinutes,
+                    "\(globalDraft.computeRefreshMinutes) min",
+                    value: $globalDraft.computeRefreshMinutes,
                     in: 1...60,
                     step: 1
                 )
@@ -266,8 +258,8 @@ struct SettingsView: View {
                     .font(.caption)
                 Spacer()
                 Stepper(
-                    "\(antigravityRefreshMinutes) min",
-                    value: $antigravityRefreshMinutes,
+                    "\(globalDraft.antigravityRefreshMinutes) min",
+                    value: $globalDraft.antigravityRefreshMinutes,
                     in: 1...60,
                     step: 1
                 )
@@ -286,25 +278,25 @@ struct SettingsView: View {
             sectionHeader("System", systemImage: "desktopcomputer")
 
             labeledField("Custom gcloud Path (optional)") {
-                TextField("/opt/homebrew/bin/gcloud", text: $customGCloudPath)
+                TextField("/opt/homebrew/bin/gcloud", text: optionalText(\.customGCloudPath))
                     .textFieldStyle(.roundedBorder)
                     .controlSize(.small)
             }
 
             labeledField("Custom agy Path (optional)") {
-                TextField("~/.local/bin/agy", text: $customAgyPath)
+                TextField("~/.local/bin/agy", text: optionalText(\.customAgyPath))
                     .textFieldStyle(.roundedBorder)
                     .controlSize(.small)
             }
 
             labeledField("Custom claude Path (optional)") {
-                TextField("~/.local/bin/claude", text: $customClaudePath)
+                TextField("~/.local/bin/claude", text: optionalText(\.customClaudePath))
                     .textFieldStyle(.roundedBorder)
                     .controlSize(.small)
             }
 
             labeledField("Custom codex Path (optional)") {
-                TextField("~/.local/bin/codex", text: $customCodexPath)
+                TextField("~/.local/bin/codex", text: optionalText(\.customCodexPath))
                     .textFieldStyle(.roundedBorder)
                     .controlSize(.small)
             }
@@ -339,14 +331,14 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
             }
 
-            Toggle("Automatically check for updates", isOn: $automaticallyCheckForUpdates)
+            Toggle("Automatically check for updates", isOn: $globalDraft.automaticallyCheckForUpdates)
                 .font(.caption)
                 .controlSize(.small)
 
-            Toggle("Automatically install updates", isOn: $automaticallyInstallUpdates)
+            Toggle("Automatically install updates", isOn: $globalDraft.automaticallyInstallUpdates)
                 .font(.caption)
                 .controlSize(.small)
-                .disabled(!automaticallyCheckForUpdates)
+                .disabled(!globalDraft.automaticallyCheckForUpdates)
 
             HStack(spacing: 8) {
                 Button("Check for Updates") {
@@ -442,40 +434,27 @@ struct SettingsView: View {
         }
     }
 
-    private func syncFromStore() {
-        draft = ProfileSettingsDraft(store.activeProfileSettings)
+    private func optionalText(_ keyPath: WritableKeyPath<GlobalSettings, String?>) -> Binding<String> {
+        Binding(
+            get: { globalDraft[keyPath: keyPath] ?? "" },
+            set: { globalDraft[keyPath: keyPath] = $0 }
+        )
+    }
 
-        let global = store.globalSettings
-        bigQueryRefreshMinutes = global.bigQueryRefreshMinutes
-        computeRefreshMinutes = global.computeRefreshMinutes
-        antigravityRefreshMinutes = global.antigravityRefreshMinutes
-        customGCloudPath = global.customGCloudPath ?? ""
-        customAgyPath = global.customAgyPath ?? ""
-        customClaudePath = global.customClaudePath ?? ""
-        customCodexPath = global.customCodexPath ?? ""
-        automaticallyCheckForUpdates = global.automaticallyCheckForUpdates
-        automaticallyInstallUpdates = global.automaticallyInstallUpdates
+    private func loadFromStore() {
+        loadProfileDraft()
+        globalDraft = store.globalSettings
         launchAtLogin = SMAppService.mainApp.status == .enabled
+    }
+
+    private func loadProfileDraft() {
+        draft = ProfileSettingsDraft(store.activeProfileSettings)
         feedback = nil
     }
 
     private func saveGeneralSettings() {
-        let trimmedGCloud = customGCloudPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedAgy = customAgyPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedClaude = customClaudePath.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedCodex = customCodexPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        let updated = GlobalSettings(
-            bigQueryRefreshMinutes: bigQueryRefreshMinutes,
-            computeRefreshMinutes: computeRefreshMinutes,
-            antigravityRefreshMinutes: antigravityRefreshMinutes,
-            customGCloudPath: trimmedGCloud.isEmpty ? nil : trimmedGCloud,
-            customAgyPath: trimmedAgy.isEmpty ? nil : trimmedAgy,
-            customClaudePath: trimmedClaude.isEmpty ? nil : trimmedClaude,
-            customCodexPath: trimmedCodex.isEmpty ? nil : trimmedCodex,
-            automaticallyCheckForUpdates: automaticallyCheckForUpdates,
-            automaticallyInstallUpdates: automaticallyCheckForUpdates && automaticallyInstallUpdates
-        )
-        store.updateGlobalSettings(updated)
+        globalDraft = globalDraft.normalized()
+        store.updateGlobalSettings(globalDraft)
         feedback = .success("General settings saved.")
     }
 
@@ -515,7 +494,6 @@ struct SettingsView: View {
                 do {
                     try await store.importServiceAccountJSON(data: data, attachToProfileID: attachToProfileID)
                     feedback = .success("Service Account key imported.")
-                    syncFromStore()
                 } catch {
                     feedback = .failure("Failed to import key: \(error.localizedDescription)")
                 }
