@@ -37,17 +37,21 @@ public enum SectionState<Value: Equatable & Sendable>: Equatable, Sendable {
 
 @MainActor
 public final class MonitorStore: ObservableObject {
+    private struct PastMonth {
+        let month: YearMonth
+        var billing: SectionState<BillingSnapshot> = .idle
+        var compute: SectionState<ComputeSnapshot> = .idle
+    }
+
     @Published public private(set) var profiles: [Profile] = []
     @Published public private(set) var activeProfileID: String?
-    @Published private var selectedPastMonth: YearMonth?
+    @Published private var pastMonth: PastMonth?
     @Published public var breakdownMode: BillingBreakdownMode = .byProject
     @Published public private(set) var currentMonthBilling: SectionState<BillingSnapshot> = .idle
     @Published public private(set) var currentMonthCompute: SectionState<ComputeSnapshot> = .idle
     @Published public private(set) var claudeUsage: SectionState<SubscriptionUsage> = .idle
     @Published public private(set) var codexUsage: SectionState<SubscriptionUsage> = .idle
     @Published public private(set) var antigravityUsage: SectionState<AntigravityUsageSnapshot> = .idle
-    @Published private var pastMonthBilling: SectionState<BillingSnapshot> = .idle
-    @Published private var pastMonthCompute: SectionState<ComputeSnapshot> = .idle
     @Published public private(set) var globalSettings: GlobalSettings
     @Published public private(set) var updateState: UpdateState = .idle
 
@@ -72,7 +76,7 @@ public final class MonitorStore: ObservableObject {
     private var antigravityPollingTask: Task<Void, Never>?
     private var updatePollingTask: Task<Void, Never>?
     private var profileGeneration: UInt64 = 0
-    private var popoverGeneration: UInt64 = 0
+    private var pastMonthGeneration: UInt64 = 0
     private var claudeSuspended = false
     private var antigravityGeneration: UInt64 = 0
     private var discoveredTablesByProfileID: [String: BigQueryTableReference] = [:]
@@ -135,15 +139,15 @@ public final class MonitorStore: ObservableObject {
     }
 
     public var selectedMonth: YearMonth {
-        selectedPastMonth ?? currentMonthProvider()
+        pastMonth?.month ?? currentMonthProvider()
     }
 
     public var popoverBilling: SectionState<BillingSnapshot> {
-        selectedPastMonth == nil ? currentMonthBilling : pastMonthBilling
+        pastMonth?.billing ?? currentMonthBilling
     }
 
     public var popoverCompute: SectionState<ComputeSnapshot> {
-        selectedPastMonth == nil ? currentMonthCompute : pastMonthCompute
+        pastMonth?.compute ?? currentMonthCompute
     }
 
     public var activeProfile: Profile? {
@@ -195,7 +199,7 @@ public final class MonitorStore: ObservableObject {
     public var isRefreshing: Bool {
         currentMonthBilling.isLoading || currentMonthCompute.isLoading ||
             claudeUsage.isLoading || codexUsage.isLoading || antigravityUsage.isLoading ||
-            pastMonthBilling.isLoading || pastMonthCompute.isLoading
+            pastMonth?.billing.isLoading == true || pastMonth?.compute.isLoading == true
     }
 
     public func reloadProfiles() {
@@ -219,23 +223,21 @@ public final class MonitorStore: ObservableObject {
         profileStore.saveActiveProfileID(id)
         currentMonthBilling = .idle
         currentMonthCompute = .idle
-        pastMonthBilling = .idle
-        pastMonthCompute = .idle
+        if let month = pastMonth?.month {
+            pastMonth = PastMonth(month: month)
+        }
         await refreshNow(manual: false)
     }
 
     public func selectMonth(_ month: YearMonth) async {
-        popoverGeneration &+= 1
         guard month < currentMonthProvider() else {
-            selectedPastMonth = nil
+            pastMonth = nil
             if case .idle = currentMonthCompute {
                 await refreshNow(manual: false)
             }
             return
         }
-        selectedPastMonth = month
-        pastMonthBilling = .idle
-        pastMonthCompute = .idle
+        pastMonth = PastMonth(month: month)
         await refreshPastMonth()
     }
 
@@ -351,8 +353,9 @@ public final class MonitorStore: ObservableObject {
         invalidateProfileContext(id)
         currentMonthBilling = .idle
         currentMonthCompute = .idle
-        pastMonthBilling = .idle
-        pastMonthCompute = .idle
+        if let month = pastMonth?.month {
+            pastMonth = PastMonth(month: month)
+        }
         reloadProfiles()
         await refreshNow(manual: false)
     }
@@ -364,7 +367,7 @@ public final class MonitorStore: ObservableObject {
         async let currentRefresh: Void = refreshCurrentMonth(includeBilling: true, includeCompute: true)
         async let antigravityRefresh: Void = refreshAntigravityUsage()
         _ = await (currentRefresh, antigravityRefresh, claudeRefresh, codexRefresh)
-        if selectedPastMonth != nil {
+        if pastMonth != nil {
             await refreshPastMonth()
         }
     }
@@ -595,7 +598,6 @@ public final class MonitorStore: ObservableObject {
 
     private func invalidateProfileContext(_ profileID: String) {
         profileGeneration &+= 1
-        popoverGeneration &+= 1
         discoveredTablesByProfileID.removeValue(forKey: profileID)
     }
 
@@ -651,41 +653,43 @@ public final class MonitorStore: ObservableObject {
     }
 
     private func refreshPastMonth() async {
-        guard let profile = activeProfile else { return }
+        guard let profile = activeProfile, let target = pastMonth else { return }
+        pastMonthGeneration &+= 1
         let pGen = profileGeneration
-        let mGen = popoverGeneration
+        let mGen = pastMonthGeneration
         let settings = profileStore.settings(for: profile.id)
         let authMode = effectiveAuthMode(for: profile)
-        guard let targetMonth = selectedPastMonth else { return }
 
-        pastMonthBilling = .loading(previous: pastMonthBilling.value)
-        pastMonthCompute = .loading(previous: pastMonthCompute.value)
+        pastMonth = PastMonth(
+            month: target.month,
+            billing: .loading(previous: target.billing.value),
+            compute: .loading(previous: target.compute.value)
+        )
 
         async let billingResult = fetchBillingState(
             profile: profile,
             settings: settings,
             authMode: authMode,
-            month: targetMonth,
-            previous: pastMonthBilling.value
+            month: target.month,
+            previous: target.billing.value
         )
         async let computeResult = fetchComputeState(
             profile: profile,
             settings: settings,
             authMode: authMode,
-            month: targetMonth,
-            previous: pastMonthCompute.value
+            month: target.month,
+            previous: target.compute.value
         )
 
         let nextBilling = await billingResult
         let nextCompute = await computeResult
         guard profileGeneration == pGen,
-              popoverGeneration == mGen,
+              pastMonthGeneration == mGen,
               activeProfile?.id == profile.id,
-              selectedPastMonth == targetMonth else {
+              pastMonth?.month == target.month else {
             return
         }
-        pastMonthBilling = nextBilling
-        pastMonthCompute = nextCompute
+        pastMonth = PastMonth(month: target.month, billing: nextBilling, compute: nextCompute)
     }
 
     private func withTokenRetry<T: Sendable>(

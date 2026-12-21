@@ -190,6 +190,127 @@ private actor PendingUsage: SubscriptionFetching {
     }
 }
 
+private actor PendingBilling: BigQueryBillingFetching {
+    private(set) var fetchedTables: [BigQueryTableReference] = []
+    private var calls: [CheckedContinuation<Result<BillingSnapshot, Error>, Never>] = []
+
+    func wait(_ count: Int) async throws {
+        let deadline = ContinuousClock.now + .seconds(3)
+        while calls.count < count {
+            guard ContinuousClock.now < deadline else { throw UsageFailure.timedOut }
+            await Task.yield()
+        }
+    }
+
+    func finish(_ index: Int, _ result: Result<BillingSnapshot, Error>) {
+        calls[index].resume(returning: result)
+    }
+
+    private var discoveries: [CheckedContinuation<Result<BigQueryTableReference?, Error>, Never>] = []
+
+    func waitForDiscovery(_ count: Int) async throws {
+        let deadline = ContinuousClock.now + .seconds(3)
+        while discoveries.count < count {
+            guard ContinuousClock.now < deadline else { throw UsageFailure.timedOut }
+            await Task.yield()
+        }
+    }
+
+    func finishDiscovery(_ index: Int, _ result: Result<BigQueryTableReference?, Error>) {
+        discoveries[index].resume(returning: result)
+    }
+
+    func discoverBillingExportTable(
+        preferredProjectID: String,
+        accessToken: String
+    ) async throws -> BigQueryTableReference? {
+        let result = await withCheckedContinuation { discoveries.append($0) }
+        try Task.checkCancellation()
+        return try result.get()
+    }
+
+    func fetchMonthlyBilling(
+        tableReference: BigQueryTableReference,
+        queryProjectID: String,
+        month: YearMonth,
+        creditGrant: CreditGrantConfig?,
+        accessToken: String
+    ) async throws -> BillingSnapshot {
+        fetchedTables.append(tableReference)
+        let result = await withCheckedContinuation { calls.append($0) }
+        try Task.checkCancellation()
+        return try result.get()
+    }
+}
+
+private actor PendingCompute: ComputeEngineFetching {
+    private var calls: [CheckedContinuation<Result<ComputeSnapshot, Error>, Never>] = []
+
+    func wait(_ count: Int) async throws {
+        let deadline = ContinuousClock.now + .seconds(3)
+        while calls.count < count {
+            guard ContinuousClock.now < deadline else { throw UsageFailure.timedOut }
+            await Task.yield()
+        }
+    }
+
+    func finish(_ index: Int, _ result: Result<ComputeSnapshot, Error>) {
+        calls[index].resume(returning: result)
+    }
+
+    func fetchMonthlyCompute(
+        projectID: String,
+        month: YearMonth,
+        vmNamePrefix: String,
+        hourlyRateUSD: Double,
+        accessToken: String,
+        now: Date
+    ) async throws -> ComputeSnapshot {
+        let result = await withCheckedContinuation { calls.append($0) }
+        try Task.checkCancellation()
+        return try result.get()
+    }
+}
+
+@MainActor
+private struct PendingMonths {
+    let store: MonitorStore
+    let billing = PendingBilling()
+    let compute = PendingCompute()
+    let current = YearMonth.current()
+
+    init(defaults: UserDefaults, profiles: [Profile]) {
+        let profileStore = ProfileStore(userDefaults: defaults)
+        for profile in profiles {
+            profileStore.saveSettings(ProfileSettings(bigQueryTable: "proj-1.billing.export_v1"), for: profile.id)
+        }
+        store = MonitorStore(
+            profileStore: profileStore,
+            keychain: StubKeychain(),
+            tokenProvider: StubTokenProvider(),
+            billingClient: billing,
+            computeClient: compute,
+            claudeClient: FixedUsage(), codexClient: FixedUsage(),
+            antigravityClient: makeUnconfiguredAntigravityClient(),
+            discoveredProfilesProvider: { profiles },
+            currentMonthProvider: { [current] in current }
+        )
+    }
+
+    func wait(_ count: Int) async throws {
+        try await billing.wait(count)
+        try await compute.wait(count)
+    }
+
+    func finish(_ index: Int, month: YearMonth) async {
+        await billing.finish(index, .success(makeBillingSnapshot(month, total: Double(index + 1))))
+        await compute.finish(index, .success(ComputeSnapshot(
+            month: month, runningVMs: [], completedVMCount: index + 1,
+            completedMinutes: 0, activeMinutes: 0, hourlyRateUSD: 0.059, fetchedAt: .now
+        )))
+    }
+}
+
 @MainActor
 final class MonitorStoreTests: XCTestCase {
     func testSpendAndWeeklyColumns() async throws {
@@ -419,6 +540,83 @@ final class MonitorStoreTests: XCTestCase {
         }
         await store.refreshNow()
         XCTAssertEqual(store.menuBarColumns, [.init("~$", "<1")])
+    }
+
+    func testLeavingPastMonthMidFetchStopsRefreshing() async throws {
+        let (defaults, suite) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let months = PendingMonths(defaults: defaults, profiles: [makeGCloudProfile()])
+        let store = months.store
+        let refresh = Task { await store.refreshNow() }
+        try await months.wait(1)
+        await months.finish(0, month: months.current)
+        await refresh.value
+
+        let previous = months.current.previous()
+        let selection = Task { await store.selectMonth(previous) }
+        try await months.wait(2)
+        XCTAssertTrue(store.isRefreshing)
+        await store.selectMonth(months.current)
+        XCTAssertFalse(store.isRefreshing)
+        await months.finish(1, month: previous)
+        await selection.value
+        XCTAssertFalse(store.isRefreshing)
+    }
+
+    func testLatestPastMonthWinsWhenResultsArriveOutOfOrder() async throws {
+        let (defaults, suite) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let months = PendingMonths(defaults: defaults, profiles: [makeGCloudProfile()])
+        let store = months.store
+        let a = months.current.previous()
+        let b = a.previous()
+        let first = Task { await store.selectMonth(a) }
+        try await months.wait(1)
+        let second = Task { await store.selectMonth(b) }
+        try await months.wait(2)
+        let latest = Task { await store.selectMonth(a) }
+        try await months.wait(3)
+
+        await months.finish(2, month: a)
+        await latest.value
+        await months.finish(1, month: b)
+        await second.value
+        await months.finish(0, month: a)
+        await first.value
+        XCTAssertEqual(store.selectedMonth, a)
+        XCTAssertEqual(store.popoverBilling.value?.totalNetCost, 3)
+        XCTAssertEqual(store.popoverCompute.value?.completedVMCount, 3)
+    }
+
+    func testProfileSwitchKeepsSelectedPastMonth() async throws {
+        let (defaults, suite) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let work = Profile(
+            id: "gcloud:work", displayName: "work", projectID: "proj-2",
+            authMode: .gcloud(configurationName: "work"), isDiscovered: true
+        )
+        let months = PendingMonths(defaults: defaults, profiles: [makeGCloudProfile(), work])
+        let store = months.store
+        let previous = months.current.previous()
+        let selection = Task { await store.selectMonth(previous) }
+        try await months.wait(1)
+        await months.finish(0, month: previous)
+        await selection.value
+        XCTAssertEqual(store.popoverBilling.value?.totalNetCost, 1)
+        XCTAssertEqual(store.popoverCompute.value?.completedVMCount, 1)
+
+        let change = Task { await store.selectProfile(work.id) }
+        try await months.wait(2)
+        XCTAssertEqual(store.selectedMonth, previous)
+        XCTAssertEqual(store.popoverBilling, .idle)
+        XCTAssertEqual(store.popoverCompute, .idle)
+        await months.finish(1, month: months.current)
+        try await months.wait(3)
+        await months.finish(2, month: previous)
+        await change.value
+        XCTAssertEqual(store.selectedMonth, previous)
+        XCTAssertEqual(store.popoverBilling.value?.totalNetCost, 3)
+        XCTAssertEqual(store.popoverCompute.value?.completedVMCount, 3)
     }
 
     func testSelectingPastMonthKeepsMenuBarPinnedToCurrentMonth() async throws {
