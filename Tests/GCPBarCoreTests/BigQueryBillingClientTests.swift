@@ -534,6 +534,201 @@ final class BigQueryBillingClientTests: XCTestCase {
         )
     }
 
+    private func discover(
+        preferredProjectID: String = "proj-a",
+        _ http: StubHTTPClient
+    ) async throws -> BigQueryTableReference? {
+        try await BigQueryBillingClient(httpClient: http).discoverBillingExportTable(
+            preferredProjectID: preferredProjectID,
+            accessToken: "ya29.token"
+        )
+    }
+
+    private func discoveryStub(
+        _ responses: [String: Result<HTTPResponse, any Error>]
+    ) -> StubHTTPClient {
+        StubHTTPClient { request in
+            let path = request.url?.path ?? ""
+            let key = path.replacingOccurrences(of: "/bigquery/v2/projects", with: "")
+            return try responses[key]?.get() ?? HTTPResponse(statusCode: 404, data: Data())
+        }
+    }
+
+    private func status(_ code: Int, _ message: String = "") -> Result<HTTPResponse, any Error> {
+        .success(HTTPResponse(statusCode: code, data: Data(message.utf8)))
+    }
+
+    private func projects(_ ids: String...) -> Result<HTTPResponse, any Error> {
+        let items = ids.map { #"{"id":"\#($0)"}"# }.joined(separator: ",")
+        return status(200, #"{"projects":[\#(items)]}"#)
+    }
+
+    private func datasets(_ ids: String...) -> Result<HTTPResponse, any Error> {
+        let items = ids.map { #"{"datasetReference":{"datasetId":"\#($0)"}}"# }.joined(separator: ",")
+        return status(200, #"{"datasets":[\#(items)]}"#)
+    }
+
+    private func tables(_ ids: String...) -> Result<HTTPResponse, any Error> {
+        let items = ids.map { #"{"tableReference":{"tableId":"\#($0)"}}"# }.joined(separator: ",")
+        return status(200, #"{"tables":[\#(items)]}"#)
+    }
+
+    private func assertDiscoveryThrows(
+        _ expected: GCPAPIError,
+        _ http: StubHTTPClient,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async {
+        do {
+            let found = try await discover(http)
+            XCTFail("Expected \(expected), got \(String(describing: found))", file: file, line: line)
+        } catch {
+            XCTAssertEqual(error as? GCPAPIError, expected, file: file, line: line)
+        }
+    }
+
+    func testDiscoveryThrowsWhenDatasetsReturn503() async {
+        await assertDiscoveryThrows(.httpStatus(503, "down"), discoveryStub([
+            "": projects("proj-a"),
+            "/proj-a/datasets": status(503, "down"),
+        ]))
+    }
+
+    func testDiscoveryThrowsWhenTablesReturn503() async {
+        await assertDiscoveryThrows(.httpStatus(503, "down"), discoveryStub([
+            "": projects("proj-a"),
+            "/proj-a/datasets": datasets("one"),
+            "/proj-a/datasets/one/tables": status(503, "down"),
+        ]))
+    }
+
+    func testDiscoveryThrowsWhenProjectListReturns429() async {
+        await assertDiscoveryThrows(.httpStatus(429, "slow down"), discoveryStub([
+            "": status(429, "slow down"),
+            "/proj-a/datasets": datasets(),
+        ]))
+    }
+
+    func testDiscoveryThrowsTheFirstFailure() async {
+        await assertDiscoveryThrows(.httpStatus(503, "first"), discoveryStub([
+            "": projects("proj-a", "proj-b"),
+            "/proj-a/datasets": datasets("one", "two"),
+            "/proj-a/datasets/one/tables": status(503, "first"),
+            "/proj-a/datasets/two/tables": status(500, "second"),
+            "/proj-b/datasets": status(502, "third"),
+        ]))
+    }
+
+    func testDiscoveryRethrowsUnauthorizedAfterEarlierFailure() async throws {
+        let http = discoveryStub([
+            "": projects("proj-a", "proj-b", "proj-c"),
+            "/proj-a/datasets": status(503, "down"),
+            "/proj-b/datasets": status(401),
+        ])
+        await assertDiscoveryThrows(.unauthorized, http)
+        let requests = await http.requests
+        XCTAssertEqual(requests.count, 3)
+    }
+
+    func testDiscoveryStopsOnUnauthorizedOrCancellationAtEveryLevel() async {
+        let stops: [Result<HTTPResponse, any Error>] = [
+            status(401),
+            .failure(CancellationError()),
+            .failure(URLError(.cancelled)),
+        ]
+        for stop in stops {
+            let levels: [(requests: Int, responses: [String: Result<HTTPResponse, any Error>])] = [
+                (1, ["/proj-a/datasets": stop]),
+                (2, ["/proj-a/datasets": datasets("one", "two"), "/proj-a/datasets/one/tables": stop]),
+                (2, ["/proj-a/datasets": datasets(), "": stop]),
+                (3, ["/proj-a/datasets": datasets(), "": projects("proj-b", "proj-c"), "/proj-b/datasets": stop]),
+                (4, [
+                    "/proj-a/datasets": datasets(),
+                    "": projects("proj-b", "proj-c"),
+                    "/proj-b/datasets": datasets("one", "two"),
+                    "/proj-b/datasets/one/tables": stop,
+                ]),
+            ]
+            for level in levels {
+                let http = discoveryStub(level.responses)
+                do {
+                    let found = try await discover(http)
+                    XCTFail("Expected \(stop) to be rethrown, got \(String(describing: found))")
+                } catch {
+                    XCTAssertTrue(
+                        error is CancellationError
+                            || (error as? URLError)?.code == .cancelled
+                            || error as? GCPAPIError == .unauthorized,
+                        "Unexpected error \(error)"
+                    )
+                }
+                let requests = await http.requests
+                XCTAssertEqual(requests.count, level.requests, "Search continued after \(stop)")
+            }
+        }
+    }
+
+    func testDiscoveryReturnsNilWhenForbidden() async throws {
+        for code in [400, 403, 404] {
+            let found = try await discover(discoveryStub([
+                "": projects("proj-a", "proj-b"),
+                "/proj-a/datasets": status(code),
+                "/proj-b/datasets": datasets("one"),
+                "/proj-b/datasets/one/tables": status(code),
+            ]))
+            XCTAssertNil(found)
+        }
+    }
+
+    func testDiscoveryFindsTableDespiteEarlierFailure() async throws {
+        let failures: [Result<HTTPResponse, any Error>] = [
+            status(503),
+            status(200, "not json"),
+            .failure(URLError(.timedOut)),
+        ]
+        for failure in failures {
+            let found = try await discover(discoveryStub([
+                "": projects("proj-a", "proj-b"),
+                "/proj-a/datasets": failure,
+                "/proj-b/datasets": datasets("one", "two"),
+                "/proj-b/datasets/one/tables": failure,
+                "/proj-b/datasets/two/tables": tables("gcp_billing_export_resource_v1_1"),
+            ]))
+            XCTAssertEqual(found?.qualifiedSQLIdentifier, "`proj-b.two.gcp_billing_export_resource_v1_1`")
+        }
+    }
+
+    func testDiscoveryReturnsStandardExportWhenAnotherDatasetFails() async throws {
+        let found = try await discover(discoveryStub([
+            "/proj-a/datasets": datasets("one", "two"),
+            "/proj-a/datasets/one/tables": tables("gcp_billing_export_v1_1"),
+            "/proj-a/datasets/two/tables": status(503),
+        ]))
+        XCTAssertEqual(found?.qualifiedSQLIdentifier, "`proj-a.one.gcp_billing_export_v1_1`")
+    }
+
+    func testDiscoverySkipsInvalidSecondaryProjectID() async throws {
+        let found = try await discover(discoveryStub([
+            "": projects("../bad", "proj-b"),
+            "/proj-a/datasets": datasets(),
+            "/proj-b/datasets": datasets("one"),
+            "/proj-b/datasets/one/tables": tables("gcp_billing_export_v1_1"),
+        ]))
+        XCTAssertEqual(found?.qualifiedSQLIdentifier, "`proj-b.one.gcp_billing_export_v1_1`")
+    }
+
+    func testDiscoveryRejectsInvalidPreferredProjectBeforeAnyRequest() async throws {
+        let http = discoveryStub([:])
+        do {
+            _ = try await discover(preferredProjectID: "../bad", http)
+            XCTFail("Expected invalidRequest")
+        } catch {
+            XCTAssertEqual(error as? GCPAPIError, .invalidRequest("Invalid GCP project ID"))
+        }
+        let requests = await http.requests
+        XCTAssertTrue(requests.isEmpty)
+    }
+
     func testPollsUntilJobCompleteAndPaginatesRows() async throws {
         let page0Incomplete = """
         {

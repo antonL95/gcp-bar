@@ -25,6 +25,7 @@ private actor StubTokenProvider: AccessTokenProviding {
 private actor StubBillingClient: BigQueryBillingFetching {
     var handler: @Sendable (YearMonth) throws -> BillingSnapshot
     var discoveredTable: BigQueryTableReference?
+    private var discoveryError: (any Error)?
     private(set) var discoverCallCount = 0
 
     init(
@@ -43,11 +44,16 @@ private actor StubBillingClient: BigQueryBillingFetching {
         discoveredTable = table
     }
 
+    func setDiscoveryError(_ error: (any Error)?) {
+        discoveryError = error
+    }
+
     func discoverBillingExportTable(
         preferredProjectID: String,
         accessToken: String
     ) async throws -> BigQueryTableReference? {
         discoverCallCount += 1
+        if let discoveryError { throw discoveryError }
         return discoveredTable
     }
 
@@ -1225,6 +1231,39 @@ final class MonitorStoreTests: XCTestCase {
         guard case .loaded = store.currentMonthBilling else {
             return XCTFail("Expected billing to load after the table appears, got \(store.currentMonthBilling)")
         }
+        let discoverCalls = await billingClient.discoverCallCount
+        XCTAssertEqual(discoverCalls, 2)
+    }
+
+    func testTransientDiscoveryFailureKeepsBilling() async throws {
+        let (defaults, suite) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let profile = makeGCloudProfile()
+        let billingClient = StubBillingClient(
+            discoveredTable: try BigQueryTableReference(rawValue: "proj-1.billing.export_v1")
+        ) { month in
+            makeBillingSnapshot(month)
+        }
+        let store = MonitorStore(
+            profileStore: ProfileStore(userDefaults: defaults),
+            keychain: StubKeychain(),
+            tokenProvider: StubTokenProvider(),
+            billingClient: billingClient,
+            computeClient: makeEmptyComputeClient(),
+            claudeClient: FixedUsage(), codexClient: FixedUsage(),
+            antigravityClient: makeUnconfiguredAntigravityClient(),
+            discoveredProfilesProvider: { [profile] }
+        )
+
+        await store.refreshNow()
+        guard case .loaded(let earlier) = store.currentMonthBilling else {
+            return XCTFail("Expected billing to load, got \(store.currentMonthBilling)")
+        }
+
+        await billingClient.setDiscoveryError(GCPAPIError.httpStatus(503, "down"))
+        await store.updateActiveProfileSettings(ProfileSettings(vmNamePrefix: "ghr-"))
+
+        XCTAssertEqual(store.currentMonthBilling, .stale(earlier, errorMessage: "HTTP 503: down"))
         let discoverCalls = await billingClient.discoverCallCount
         XCTAssertEqual(discoverCalls, 2)
     }

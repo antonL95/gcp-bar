@@ -74,94 +74,119 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
         preferredProjectID: String,
         accessToken: String
     ) async throws -> BigQueryTableReference? {
+        var firstFailure: (any Error)?
         if let found = try await scanProjectForBillingExportTable(
+            encodedProject: try Self.validatedProjectPathSegment(preferredProjectID),
             projectID: preferredProjectID,
-            accessToken: accessToken
+            accessToken: accessToken,
+            firstFailure: &firstFailure
         ) {
             return found
         }
 
-        let accessibleProjects = try await listAccessibleProjects(accessToken: accessToken)
+        let accessibleProjects = try await listIfAvailable(
+            BigQueryProjectsResponse.self,
+            path: "",
+            accessToken: accessToken,
+            firstFailure: &firstFailure
+        )?.projects?.compactMap(\.id) ?? []
         for projectID in accessibleProjects.prefix(10) where projectID != preferredProjectID {
-            if let found = try? await scanProjectForBillingExportTable(
+            guard let encodedProject = try? Self.validatedProjectPathSegment(projectID) else {
+                continue
+            }
+            if let found = try await scanProjectForBillingExportTable(
+                encodedProject: encodedProject,
                 projectID: projectID,
-                accessToken: accessToken
+                accessToken: accessToken,
+                firstFailure: &firstFailure
             ) {
                 return found
             }
         }
+        if let firstFailure {
+            throw firstFailure
+        }
         return nil
     }
 
-    private func listAccessibleProjects(accessToken: String) async throws -> [String] {
-        guard let url = URL(string: "https://bigquery.googleapis.com/bigquery/v2/projects") else {
-            return []
-        }
-        var request = URLRequest(url: url)
-        request.httpMethod = "GET"
-        request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+    private func listIfAvailable<Response: Decodable>(
+        _ type: Response.Type,
+        path: String,
+        accessToken: String,
+        firstFailure: inout (any Error)?
+    ) async throws -> Response? {
+        do {
+            guard let url = URL(string: "https://bigquery.googleapis.com/bigquery/v2/projects\(path)") else {
+                throw GCPAPIError.invalidRequest("Invalid BigQuery URL")
+            }
+            var request = URLRequest(url: url)
+            request.httpMethod = "GET"
+            request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
 
-        let response = try await httpClient.send(request)
-        if let apiError = GCPAPIError.from(response: response) {
-            if case .unauthorized = apiError {
+            let response = try await httpClient.send(request)
+            if let apiError = GCPAPIError.from(response: response) {
                 throw apiError
             }
-            return []
+            return try JSONDecoder().decode(type, from: response.data)
+        } catch {
+            if Self.stopsDiscovery(error) {
+                throw error
+            }
+            if firstFailure == nil, !Self.meansNotAvailable(error) {
+                firstFailure = error
+            }
+            return nil
         }
+    }
 
-        let decoded = try JSONDecoder().decode(BigQueryProjectsResponse.self, from: response.data)
-        return (decoded.projects ?? []).compactMap { $0.id }
+    private static func stopsDiscovery(_ error: any Error) -> Bool {
+        error is CancellationError
+            || (error as? URLError)?.code == .cancelled
+            || error as? GCPAPIError == .unauthorized
+    }
+
+    private static func meansNotAvailable(_ error: any Error) -> Bool {
+        switch error as? GCPAPIError {
+        case .forbidden, .notFound:
+            return true
+        case .httpStatus(let code, _):
+            return (400...499).contains(code) && code != 429
+        case .unauthorized, .invalidRequest, .none:
+            return false
+        }
     }
 
     private func scanProjectForBillingExportTable(
+        encodedProject: String,
         projectID: String,
-        accessToken: String
+        accessToken: String,
+        firstFailure: inout (any Error)?
     ) async throws -> BigQueryTableReference? {
-        let encodedProject = try Self.validatedProjectPathSegment(projectID)
-        guard let datasetsURL = URL(
-            string: "https://bigquery.googleapis.com/bigquery/v2/projects/\(encodedProject)/datasets"
-        ) else {
-            return nil
-        }
-
-        var datasetsRequest = URLRequest(url: datasetsURL)
-        datasetsRequest.httpMethod = "GET"
-        datasetsRequest.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
-
-        let datasetsResponse = try await httpClient.send(datasetsRequest)
-        if let apiError = GCPAPIError.from(response: datasetsResponse) {
-            if case .unauthorized = apiError {
-                throw apiError
-            }
-            return nil
-        }
-
-        let datasetsDecoded = try JSONDecoder().decode(BigQueryDatasetsResponse.self, from: datasetsResponse.data)
+        let datasets = try await listIfAvailable(
+            BigQueryDatasetsResponse.self,
+            path: "/\(encodedProject)/datasets",
+            accessToken: accessToken,
+            firstFailure: &firstFailure
+        )?.datasets ?? []
         let allowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))
         var standardFallback: BigQueryTableReference?
 
-        for dataset in datasetsDecoded.datasets ?? [] {
+        for dataset in datasets {
             let dsProject = dataset.datasetReference.projectId ?? projectID
             let dsID = dataset.datasetReference.datasetId
             guard let encodedDSProject = try? Self.validatedProjectPathSegment(dsProject),
-                  let encodedDSID = dsID.addingPercentEncoding(withAllowedCharacters: allowed),
-                  let tablesURL = URL(
-                    string: "https://bigquery.googleapis.com/bigquery/v2/projects/\(encodedDSProject)/datasets/\(encodedDSID)/tables"
-                  ) else {
+                  let encodedDSID = dsID.addingPercentEncoding(withAllowedCharacters: allowed) else {
                 continue
             }
 
-            var tablesRequest = URLRequest(url: tablesURL)
-            tablesRequest.httpMethod = "GET"
-            tablesRequest.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+            let tables = try await listIfAvailable(
+                BigQueryTablesResponse.self,
+                path: "/\(encodedDSProject)/datasets/\(encodedDSID)/tables",
+                accessToken: accessToken,
+                firstFailure: &firstFailure
+            )?.tables ?? []
 
-            let tablesResponse = try await httpClient.send(tablesRequest)
-            guard (200...299).contains(tablesResponse.statusCode),
-                  let tablesDecoded = try? JSONDecoder().decode(BigQueryTablesResponse.self, from: tablesResponse.data) else {
-                continue
-            }
-
-            for table in tablesDecoded.tables ?? [] {
+            for table in tables {
                 let tableID = table.tableReference.tableId
                 let tProject = table.tableReference.projectId ?? dsProject
                 let tDataset = table.tableReference.datasetId ?? dsID
