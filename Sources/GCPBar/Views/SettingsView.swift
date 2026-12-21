@@ -301,24 +301,12 @@ struct SettingsView: View {
                     .controlSize(.small)
             }
 
-            Toggle("Launch at login", isOn: $launchAtLogin)
-                .font(.caption)
-                .controlSize(.small)
-                .onChange(of: launchAtLogin) { enabled in
-                    do {
-                        if enabled {
-                            try SMAppService.mainApp.register()
-                        } else {
-                            try SMAppService.mainApp.unregister()
-                        }
-                        if case .failure = feedback {
-                            feedback = nil
-                        }
-                    } catch {
-                        feedback = .failure("Could not update Launch at Login: \(error.localizedDescription)")
-                        launchAtLogin = SMAppService.mainApp.status == .enabled
-                    }
-                }
+            Toggle("Launch at login", isOn: Binding(
+                get: { launchAtLogin },
+                set: { setLaunchAtLogin($0) }
+            ))
+            .font(.caption)
+            .controlSize(.small)
         }
         .modernCard()
 
@@ -450,6 +438,23 @@ struct SettingsView: View {
     private func loadProfileDraft() {
         draft = ProfileSettingsDraft(store.activeProfileSettings)
         feedback = nil
+    }
+
+    private func setLaunchAtLogin(_ enabled: Bool) {
+        do {
+            if enabled {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+            launchAtLogin = enabled
+            if case .failure = feedback {
+                feedback = nil
+            }
+        } catch {
+            feedback = .failure("Could not update Launch at Login: \(error.localizedDescription)")
+            launchAtLogin = SMAppService.mainApp.status == .enabled
+        }
     }
 
     private func saveGeneralSettings() {
