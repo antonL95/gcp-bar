@@ -76,6 +76,8 @@ public final class MonitorStore: ObservableObject {
     private var antigravityPollingTask: Task<Void, Never>?
     private var updatePollingTask: Task<Void, Never>?
     private var profileGeneration: UInt64 = 0
+    private var billingGeneration: UInt64 = 0
+    private var computeGeneration: UInt64 = 0
     private var pastMonthGeneration: UInt64 = 0
     private var claudeSuspended = false
     private var antigravityGeneration: UInt64 = 0
@@ -521,6 +523,20 @@ public final class MonitorStore: ObservableObject {
         await refreshClaudeUsage()
     }
 
+    func pollBilling() async {
+        guard !Task.isCancelled, !currentMonthBilling.isLoading else { return }
+        await Task {
+            await refreshCurrentMonth(includeBilling: true, includeCompute: false)
+        }.value
+    }
+
+    func pollCompute() async {
+        guard !Task.isCancelled, !currentMonthCompute.isLoading else { return }
+        await Task {
+            await refreshCurrentMonth(includeBilling: false, includeCompute: true)
+        }.value
+    }
+
     public func startPolling() {
         stopPolling()
         let bqInterval = max(1, globalSettings.bigQueryRefreshMinutes)
@@ -604,6 +620,20 @@ public final class MonitorStore: ObservableObject {
     private func refreshCurrentMonth(includeBilling: Bool, includeCompute: Bool) async {
         guard let profile = activeProfile else { return }
         let generation = profileGeneration
+        let bGen: UInt64?
+        if includeBilling {
+            billingGeneration &+= 1
+            bGen = billingGeneration
+        } else {
+            bGen = nil
+        }
+        let cGen: UInt64?
+        if includeCompute {
+            computeGeneration &+= 1
+            cGen = computeGeneration
+        } else {
+            cGen = nil
+        }
         let settings = profileStore.settings(for: profile.id)
         let authMode = effectiveAuthMode(for: profile)
         let current = currentMonthProvider()
@@ -643,11 +673,11 @@ public final class MonitorStore: ObservableObject {
             return
         }
 
-        if let nextBilling {
+        if let nextBilling, billingGeneration == bGen {
             currentMonthBilling = nextBilling
         }
 
-        if let nextCompute {
+        if let nextCompute, computeGeneration == cGen {
             currentMonthCompute = nextCompute
         }
     }

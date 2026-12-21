@@ -619,6 +619,94 @@ final class MonitorStoreTests: XCTestCase {
         XCTAssertEqual(store.popoverCompute.value?.completedVMCount, 3)
     }
 
+    func testOlderBillingRefreshCannotOverwriteNewer() async throws {
+        let (defaults, suite) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let months = PendingMonths(defaults: defaults, profiles: [makeGCloudProfile()])
+        let store = months.store
+
+        let first = Task { await store.refreshNow() }
+        try await months.wait(1)
+        let second = Task { await store.refreshNow() }
+        try await months.wait(2)
+
+        await months.billing.finish(1, .success(makeBillingSnapshot(months.current, total: 9)))
+        await months.compute.finish(1, .success(ComputeSnapshot(
+            month: months.current, runningVMs: [], completedVMCount: 2,
+            completedMinutes: 0, activeMinutes: 0, hourlyRateUSD: 0.059, fetchedAt: .now
+        )))
+        await second.value
+
+        await months.billing.finish(0, .success(makeBillingSnapshot(months.current, total: 5)))
+        await months.compute.finish(0, .success(ComputeSnapshot(
+            month: months.current, runningVMs: [], completedVMCount: 1,
+            completedMinutes: 0, activeMinutes: 0, hourlyRateUSD: 0.059, fetchedAt: .now
+        )))
+        await first.value
+
+        XCTAssertEqual(store.currentMonthBilling.value?.totalNetCost, 9)
+    }
+
+    func testOlderComputeRefreshCannotOverwriteNewer() async throws {
+        let (defaults, suite) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let months = PendingMonths(defaults: defaults, profiles: [makeGCloudProfile()])
+        let store = months.store
+
+        let first = Task { await store.refreshNow() }
+        try await months.wait(1)
+        let second = Task { await store.refreshNow() }
+        try await months.wait(2)
+
+        await months.billing.finish(1, .success(makeBillingSnapshot(months.current, total: 9)))
+        await months.compute.finish(1, .success(ComputeSnapshot(
+            month: months.current, runningVMs: [], completedVMCount: 9,
+            completedMinutes: 0, activeMinutes: 0, hourlyRateUSD: 0.059, fetchedAt: .now
+        )))
+        await second.value
+
+        await months.billing.finish(0, .success(makeBillingSnapshot(months.current, total: 5)))
+        await months.compute.finish(0, .success(ComputeSnapshot(
+            month: months.current, runningVMs: [], completedVMCount: 5,
+            completedMinutes: 0, activeMinutes: 0, hourlyRateUSD: 0.059, fetchedAt: .now
+        )))
+        await first.value
+
+        XCTAssertEqual(store.currentMonthCompute.value?.completedVMCount, 9)
+    }
+
+    func testComputePollDoesNotDropPendingBilling() async throws {
+        let (defaults, suite) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let months = PendingMonths(defaults: defaults, profiles: [makeGCloudProfile()])
+        let store = months.store
+
+        let billingPoll = Task { await store.pollBilling() }
+        try await months.billing.wait(1)
+
+        let computePoll = Task { await store.pollCompute() }
+        try await months.compute.wait(1)
+        await months.compute.finish(0, .success(ComputeSnapshot(
+            month: months.current, runningVMs: [], completedVMCount: 3,
+            completedMinutes: 0, activeMinutes: 0, hourlyRateUSD: 0.059, fetchedAt: .now
+        )))
+        await computePoll.value
+
+        await months.billing.finish(0, .success(makeBillingSnapshot(months.current, total: 7)))
+        await billingPoll.value
+
+        if case .loaded(let billing) = store.currentMonthBilling {
+            XCTAssertEqual(billing.totalNetCost, 7)
+        } else {
+            XCTFail("Expected currentMonthBilling to be loaded")
+        }
+        if case .loaded(let compute) = store.currentMonthCompute {
+            XCTAssertEqual(compute.completedVMCount, 3)
+        } else {
+            XCTFail("Expected currentMonthCompute to be loaded")
+        }
+    }
+
     func testSelectingPastMonthKeepsMenuBarPinnedToCurrentMonth() async throws {
         let (defaults, suite) = try makeDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
