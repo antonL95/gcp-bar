@@ -63,6 +63,10 @@ public extension BigQueryBillingFetching {
     }
 }
 
+private protocol BigQueryListPage: Decodable {
+    var nextPageToken: String? { get }
+}
+
 public struct BigQueryBillingClient: BigQueryBillingFetching {
     private let httpClient: HTTPClient
 
@@ -139,6 +143,33 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
         }
     }
 
+    private func listPages<Page: BigQueryListPage>(
+        _ type: Page.Type,
+        path: String,
+        accessToken: String,
+        firstFailure: inout (any Error)?
+    ) async throws -> [Page] {
+        let unreserved = CharacterSet(
+            charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
+        )
+        var pages: [Page] = []
+        var tokenQuery = ""
+        while let page = try await listIfAvailable(
+            type,
+            path: "\(path)?maxResults=1000\(tokenQuery)",
+            accessToken: accessToken,
+            firstFailure: &firstFailure
+        ) {
+            pages.append(page)
+            guard let token = page.nextPageToken, !token.isEmpty,
+                  let encodedToken = token.addingPercentEncoding(withAllowedCharacters: unreserved) else {
+                break
+            }
+            tokenQuery = "&pageToken=\(encodedToken)"
+        }
+        return pages
+    }
+
     private static func stopsDiscovery(_ error: any Error) -> Bool {
         error is CancellationError
             || (error as? URLError)?.code == .cancelled
@@ -162,12 +193,12 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
         accessToken: String,
         firstFailure: inout (any Error)?
     ) async throws -> BigQueryTableReference? {
-        let datasets = try await listIfAvailable(
+        let datasets = try await listPages(
             BigQueryDatasetsResponse.self,
             path: "/\(encodedProject)/datasets",
             accessToken: accessToken,
             firstFailure: &firstFailure
-        )?.datasets ?? []
+        ).flatMap { $0.datasets ?? [] }
         let allowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))
         var standardFallback: BigQueryTableReference?
 
@@ -179,12 +210,12 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
                 continue
             }
 
-            let tables = try await listIfAvailable(
+            let tables = try await listPages(
                 BigQueryTablesResponse.self,
                 path: "/\(encodedDSProject)/datasets/\(encodedDSID)/tables",
                 accessToken: accessToken,
                 firstFailure: &firstFailure
-            )?.tables ?? []
+            ).flatMap { $0.tables ?? [] }
 
             for table in tables {
                 let tableID = table.tableReference.tableId
@@ -657,7 +688,7 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
         let projects: [ProjectItem]?
     }
 
-    private struct BigQueryDatasetsResponse: Decodable {
+    private struct BigQueryDatasetsResponse: BigQueryListPage {
         struct DatasetItem: Decodable {
             struct Reference: Decodable {
                 let projectId: String?
@@ -666,9 +697,10 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
             let datasetReference: Reference
         }
         let datasets: [DatasetItem]?
+        let nextPageToken: String?
     }
 
-    private struct BigQueryTablesResponse: Decodable {
+    private struct BigQueryTablesResponse: BigQueryListPage {
         struct TableItem: Decodable {
             struct Reference: Decodable {
                 let projectId: String?
@@ -678,5 +710,6 @@ public struct BigQueryBillingClient: BigQueryBillingFetching {
             let tableReference: Reference
         }
         let tables: [TableItem]?
+        let nextPageToken: String?
     }
 }
