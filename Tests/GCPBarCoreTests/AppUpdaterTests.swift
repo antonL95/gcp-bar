@@ -129,6 +129,53 @@ private func makeTemporaryDirectory() throws -> URL {
     return dir
 }
 
+private func finishedProcessID() throws -> Int32 {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/usr/bin/true")
+    try process.run()
+    process.waitUntilExit()
+    return process.processIdentifier
+}
+
+private func makeDummyApp(at url: URL, versionText: String) throws {
+    try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+    try versionText.write(
+        to: url.appendingPathComponent("version.txt"),
+        atomically: true,
+        encoding: .utf8
+    )
+}
+
+private func runInstallScript(
+    pid: Int32,
+    stagedApp: URL,
+    targetApp: URL,
+    backupApp: URL,
+    tempDir: URL
+) throws -> Int32 {
+    let scriptPath = tempDir.appendingPathComponent("install.sh")
+    try AppUpdater.installScript.write(to: scriptPath, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptPath.path)
+
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/bin/sh")
+    process.arguments = [
+        scriptPath.path,
+        String(pid),
+        stagedApp.path,
+        targetApp.path,
+        backupApp.path,
+        tempDir.path,
+        "/usr/bin/true"
+    ]
+    process.standardInput = FileHandle.nullDevice
+    process.standardOutput = FileHandle.nullDevice
+    process.standardError = FileHandle.nullDevice
+    try process.run()
+    process.waitUntilExit()
+    return process.terminationStatus
+}
+
 final class AppUpdaterTests: XCTestCase {
     func testSemanticVersionParsingAndComparison() throws {
         let v1 = try XCTUnwrap(SemanticVersion("v0.1.2"))
@@ -438,5 +485,86 @@ final class AppUpdaterTests: XCTestCase {
         XCTAssertEqual(detachCount, 1)
         XCTAssertEqual(mountPointExisted, [true])
         XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: tempRoot.path).isEmpty)
+    }
+
+    func testInstallScriptReplacesApp() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let targetApp = root.appendingPathComponent("GCPBar.app", isDirectory: true)
+        let tempDir = root.appendingPathComponent("temp", isDirectory: true)
+        let stagedApp = tempDir.appendingPathComponent("GCPBar.app", isDirectory: true)
+        let backupApp = root.appendingPathComponent(".GCPBar.app.previous-\(UUID().uuidString)", isDirectory: true)
+
+        try makeDummyApp(at: targetApp, versionText: "old")
+        try makeDummyApp(at: stagedApp, versionText: "new")
+
+        let status = try runInstallScript(
+            pid: try finishedProcessID(),
+            stagedApp: stagedApp,
+            targetApp: targetApp,
+            backupApp: backupApp,
+            tempDir: tempDir
+        )
+
+        XCTAssertEqual(status, 0)
+        XCTAssertEqual(try String(contentsOf: targetApp.appendingPathComponent("version.txt"), encoding: .utf8), "new")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: backupApp.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tempDir.path))
+    }
+
+    func testInstallScriptRestoresAppWhenReplacementFails() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let targetApp = root.appendingPathComponent("GCPBar.app", isDirectory: true)
+        let tempDir = root.appendingPathComponent("temp", isDirectory: true)
+        let stagedApp = tempDir.appendingPathComponent("GCPBar.app", isDirectory: true)
+        let backupApp = root.appendingPathComponent(".GCPBar.app.previous-\(UUID().uuidString)", isDirectory: true)
+
+        try makeDummyApp(at: targetApp, versionText: "old")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+
+        let status = try runInstallScript(
+            pid: try finishedProcessID(),
+            stagedApp: stagedApp,
+            targetApp: targetApp,
+            backupApp: backupApp,
+            tempDir: tempDir
+        )
+
+        XCTAssertEqual(status, 0)
+        XCTAssertEqual(try String(contentsOf: targetApp.appendingPathComponent("version.txt"), encoding: .utf8), "old")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: backupApp.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tempDir.path))
+    }
+
+    func testInstallScriptHandlesSpacesAndQuotesInPaths() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let appsDir = root.appendingPathComponent(#"My "Apps" $HOME"#, isDirectory: true)
+        try FileManager.default.createDirectory(at: appsDir, withIntermediateDirectories: true)
+
+        let targetApp = appsDir.appendingPathComponent("GCPBar.app", isDirectory: true)
+        let tempDir = root.appendingPathComponent(#"temp "dir" $HOME"#, isDirectory: true)
+        let stagedApp = tempDir.appendingPathComponent("GCPBar.app", isDirectory: true)
+        let backupApp = appsDir.appendingPathComponent(".GCPBar.app.previous-\(UUID().uuidString)", isDirectory: true)
+
+        try makeDummyApp(at: targetApp, versionText: "old")
+        try makeDummyApp(at: stagedApp, versionText: "new")
+
+        let status = try runInstallScript(
+            pid: try finishedProcessID(),
+            stagedApp: stagedApp,
+            targetApp: targetApp,
+            backupApp: backupApp,
+            tempDir: tempDir
+        )
+
+        XCTAssertEqual(status, 0)
+        XCTAssertEqual(try String(contentsOf: targetApp.appendingPathComponent("version.txt"), encoding: .utf8), "new")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: backupApp.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tempDir.path))
     }
 }

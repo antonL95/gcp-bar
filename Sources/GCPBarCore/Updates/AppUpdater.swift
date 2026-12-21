@@ -149,6 +149,32 @@ public struct AppUpdater: AppUpdating {
         return team
     }
 
+    static let installScript = #"""
+    #!/bin/sh
+    pid="$1"
+    staged="$2"
+    target="$3"
+    backup="$4"
+    temp_dir="$5"
+    open_cmd="${6:-/usr/bin/open}"
+
+    while kill -0 "$pid" 2>/dev/null; do
+      sleep 0.2
+    done
+
+    if mv -- "$target" "$backup" 2>/dev/null; then
+      if mv -- "$staged" "$target" 2>/dev/null; then
+        rm -rf -- "$backup"
+      else
+        rm -rf -- "$target"
+        mv -- "$backup" "$target" 2>/dev/null || true
+      fi
+    fi
+
+    "$open_cmd" "$target"
+    rm -rf -- "$temp_dir"
+    """#
+
     static func signatureRequirement(teamIdentifier: String) -> String {
         "anchor apple generic and certificate leaf[subject.OU] = \"\(teamIdentifier)\""
     }
@@ -279,23 +305,23 @@ public struct AppUpdater: AppUpdating {
             }
 
             let pid = ProcessInfo.processInfo.processIdentifier
+            let backupApp = targetAppURL
+                .deletingLastPathComponent()
+                .appendingPathComponent(".\(targetAppURL.lastPathComponent).previous-\(UUID().uuidString)")
             let scriptPath = tempDir.appendingPathComponent("install.sh")
-            let script = """
-            #!/bin/sh
-            while kill -0 \(pid) 2>/dev/null; do
-              sleep 0.2
-            done
-            rm -rf "\(targetAppURL.path)"
-            mv "\(stagedApp.path)" "\(targetAppURL.path)"
-            open "\(targetAppURL.path)"
-            rm -rf "\(tempDir.path)"
-            """
-            try script.write(to: scriptPath, atomically: true, encoding: .utf8)
+            try Self.installScript.write(to: scriptPath, atomically: true, encoding: .utf8)
             try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptPath.path)
 
             let launcher = Process()
             launcher.executableURL = URL(fileURLWithPath: "/bin/sh")
-            launcher.arguments = [scriptPath.path]
+            launcher.arguments = [
+                scriptPath.path,
+                String(pid),
+                stagedApp.path,
+                targetAppURL.path,
+                backupApp.path,
+                tempDir.path
+            ]
             launcher.standardInput = FileHandle.nullDevice
             launcher.standardOutput = FileHandle.nullDevice
             launcher.standardError = FileHandle.nullDevice
