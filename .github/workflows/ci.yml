@@ -18,6 +18,7 @@ jobs:
         run: ./scripts/package-dmg.sh v0.0.0-ci
       - name: Check packaged app
         run: |
+          (cd dist && shasum -a 256 -c GCPBar-*.dmg.sha256)
           ARCHS="$(lipo -archs dist/GCPBar.app/Contents/MacOS/GCPBar)"
           [[ "${ARCHS}" == *arm64* && "${ARCHS}" == *x86_64* ]] || { echo "Unexpected architectures: ${ARCHS}"; exit 1; }
           VERSION="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" dist/GCPBar.app/Contents/Info.plist)"
