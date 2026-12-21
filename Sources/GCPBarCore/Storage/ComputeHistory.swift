@@ -168,8 +168,6 @@ public actor FileComputeHistory: ComputeHistoryStoring {
 
     private static func combine(_ existing: ComputeHistory, with update: ComputeHistory, now: Date) -> ComputeHistory {
         let cutoff = now.addingTimeInterval(-retentionInterval)
-        let events = existing.events.union(update.events).filter { $0.timestamp >= cutoff }
-
         var lastSeen = existing.lastSeenRunning
         for (instance, date) in update.lastSeenRunning {
             if let current = lastSeen[instance] {
@@ -181,6 +179,19 @@ public actor FileComputeHistory: ComputeHistoryStoring {
             }
         }
         lastSeen = lastSeen.filter { $0.value >= cutoff }
+
+        var events: Set<ComputeEvent> = []
+        var latestExpired: [String: ComputeEvent] = [:]
+        for event in existing.events.union(update.events) {
+            if event.timestamp >= cutoff {
+                events.insert(event)
+            } else if event.timestamp > latestExpired[event.instance]?.timestamp ?? .distantPast {
+                latestExpired[event.instance] = event
+            }
+        }
+        for (instance, event) in latestExpired where event.kind == .opens && lastSeen[instance] != nil {
+            events.insert(event)
+        }
 
         return ComputeHistory(events: events, lastSeenRunning: lastSeen)
     }

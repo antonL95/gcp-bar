@@ -192,6 +192,28 @@ final class ComputeHistoryTests: XCTestCase {
         XCTAssertEqual(prunedAgain.lastSeenRunning, ["z/vm-recent": cutoff.addingTimeInterval(1)])
     }
 
+    func testOldStartIsKeptOnlyForRunStillOpenAtRetentionCutoff() async throws {
+        let dir = try makeTempDirectory()
+        defer { removeTempDirectory(dir) }
+
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let cutoff = now.addingTimeInterval(-400 * 86_400)
+        let openStart = ComputeEvent(instance: "z/vm-open", timestamp: cutoff.addingTimeInterval(-100), kind: .opens)
+        let closedStart = ComputeEvent(instance: "z/vm-closed", timestamp: cutoff.addingTimeInterval(-100), kind: .opens)
+        let closedStop = ComputeEvent(instance: "z/vm-closed", timestamp: cutoff.addingTimeInterval(-50), kind: .closes)
+
+        let merged = await FileComputeHistory(directory: dir).merge(
+            ComputeHistory(
+                events: [openStart, closedStart, closedStop],
+                lastSeenRunning: ["z/vm-open": now, "z/vm-closed": now]
+            ),
+            projectID: "proj",
+            now: now
+        )
+
+        XCTAssertEqual(merged.events, [openStart])
+    }
+
     func testUnreadableFileIsRenamedWithoutOverwritingEarlierUnreadableFiles() async throws {
         let dir = try makeTempDirectory()
         defer { removeTempDirectory(dir) }

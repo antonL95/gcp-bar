@@ -88,7 +88,7 @@ public final class MonitorStore: ObservableObject {
         keychain: KeychainStoring = MacOSKeychainStore(),
         tokenProvider: AccessTokenProviding? = nil,
         billingClient: BigQueryBillingFetching = BigQueryBillingClient(),
-        computeClient: ComputeEngineFetching = ComputeEngineClient(),
+        computeClient: ComputeEngineFetching = ComputeEngineClient(history: FileComputeHistory()),
         claudeClient: (any SubscriptionFetching)? = nil,
         codexClient: (any SubscriptionFetching)? = nil,
         antigravityClient: AntigravityUsageFetching? = nil,
