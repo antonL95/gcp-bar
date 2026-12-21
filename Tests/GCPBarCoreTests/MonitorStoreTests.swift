@@ -799,6 +799,88 @@ final class MonitorStoreTests: XCTestCase {
         XCTAssertEqual(fetchedCount, 1)
     }
 
+    func testChangingClaudePathWhilePausedKeepsWarning() async throws {
+        let (defaults, suite) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let probe = TurnProbe()
+        let store = quotaStore(defaults, probe, FixedUsage())
+
+        await store.refreshNow()
+        XCTAssertTrue(store.claudeUsage.isFailed)
+        let countAfterFirstRefresh = await probe.count
+        XCTAssertEqual(countAfterFirstRefresh, 1)
+
+        var settings = store.globalSettings
+        settings.customClaudePath = "/custom/claude"
+        store.updateGlobalSettings(settings)
+        await Task.yield()
+
+        XCTAssertTrue(store.claudeUsage.isFailed)
+        let countAfterPathChange = await probe.count
+        XCTAssertEqual(countAfterPathChange, 1)
+
+        await store.refreshNow()
+        XCTAssertEqual(store.claudeUsage.value?.weeklyRemaining, 85)
+    }
+
+    func testDiscoveryFromOldIdentityIsNotCached() async throws {
+        let (defaults, suite) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let profile = makeGCloudProfile()
+        let current = YearMonth.current()
+        let billing = PendingBilling()
+        let compute = PendingCompute()
+        let store = MonitorStore(
+            profileStore: ProfileStore(userDefaults: defaults),
+            keychain: StubKeychain(),
+            tokenProvider: StubTokenProvider(),
+            billingClient: billing,
+            computeClient: compute,
+            claudeClient: FixedUsage(), codexClient: FixedUsage(),
+            antigravityClient: makeUnconfiguredAntigravityClient(),
+            discoveredProfilesProvider: { [profile] },
+            currentMonthProvider: { current }
+        )
+
+        let tableA = try BigQueryTableReference(rawValue: "proj-a.billing.export_a")
+        let tableB = try BigQueryTableReference(rawValue: "proj-b.billing.export_b")
+        let emptyCompute = ComputeSnapshot(
+            month: current, runningVMs: [], completedVMCount: 0,
+            completedMinutes: 0, activeMinutes: 0, hourlyRateUSD: 0.059, fetchedAt: .now
+        )
+
+        let first = Task { await store.refreshNow() }
+        try await billing.waitForDiscovery(1)
+        try await compute.wait(1)
+
+        let second = Task { await store.updateActiveProfileSettings(ProfileSettings(bigQueryTable: nil)) }
+        try await billing.waitForDiscovery(2)
+        try await compute.wait(2)
+
+        await billing.finishDiscovery(1, .success(tableB))
+        try await billing.wait(1)
+
+        await billing.finishDiscovery(0, .success(tableA))
+        try await billing.wait(2)
+
+        await billing.finish(0, .success(makeBillingSnapshot(current, total: 2)))
+        await billing.finish(1, .success(makeBillingSnapshot(current, total: 1)))
+        await compute.finish(0, .success(emptyCompute))
+        await compute.finish(1, .success(emptyCompute))
+        await second.value
+        await first.value
+
+        let third = Task { await store.refreshNow() }
+        try await billing.wait(3)
+        try await compute.wait(3)
+        await billing.finish(2, .success(makeBillingSnapshot(current, total: 3)))
+        await compute.finish(2, .success(emptyCompute))
+        await third.value
+
+        let fetched = await billing.fetchedTables
+        XCTAssertEqual(fetched, [tableB, tableA, tableB])
+    }
+
     func testSelectingPastMonthKeepsMenuBarPinnedToCurrentMonth() async throws {
         let (defaults, suite) = try makeDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }

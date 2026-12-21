@@ -254,7 +254,7 @@ public final class MonitorStore: ObservableObject {
     public func updateGlobalSettings(_ settings: GlobalSettings) {
         let agyPathChanged = globalSettings.customAgyPath != settings.customAgyPath
         let claudeChanged = globalSettings.customClaudePath != settings.customClaudePath
-        if claudeChanged {
+        if claudeChanged && !claudeSuspended {
             claudeGeneration &+= 1
             claudeUsage = .idle
         }
@@ -266,7 +266,7 @@ public final class MonitorStore: ObservableObject {
         globalSettings = settings
         profileStore.saveGlobalSettings(settings)
         restartPolling()
-        if claudeChanged {
+        if claudeChanged && !claudeSuspended {
             let generation = claudeGeneration
             Task {
                 guard generation == claudeGeneration else { return }
@@ -659,7 +659,8 @@ public final class MonitorStore: ObservableObject {
                 settings: settings,
                 authMode: authMode,
                 month: current,
-                previous: currentMonthBilling.value
+                previous: currentMonthBilling.value,
+                profileGeneration: generation
             )
             : nil
 
@@ -708,7 +709,8 @@ public final class MonitorStore: ObservableObject {
             settings: settings,
             authMode: authMode,
             month: target.month,
-            previous: target.billing.value
+            previous: target.billing.value,
+            profileGeneration: pGen
         )
         async let computeResult = fetchComputeState(
             profile: profile,
@@ -748,7 +750,8 @@ public final class MonitorStore: ObservableObject {
         settings: ProfileSettings,
         authMode: AuthMode,
         month: YearMonth,
-        previous: BillingSnapshot?
+        previous: BillingSnapshot?,
+        profileGeneration expectedProfileGeneration: UInt64
     ) async -> SectionState<BillingSnapshot> {
         let tableRef: BigQueryTableReference
         let usesDiscoveredTable: Bool
@@ -778,7 +781,9 @@ public final class MonitorStore: ObservableObject {
                     guard let resolved = discovered else {
                         return .unconfigured
                     }
-                    discoveredTablesByProfileID[profile.id] = resolved
+                    if profileGeneration == expectedProfileGeneration {
+                        discoveredTablesByProfileID[profile.id] = resolved
+                    }
                     tableRef = resolved
                 } catch {
                     return mapErrorState(error, previous: previous)
@@ -808,7 +813,7 @@ public final class MonitorStore: ObservableObject {
             }
             return .loaded(snapshot)
         } catch {
-            if usesDiscoveredTable, case .notFound = error as? GCPAPIError {
+            if usesDiscoveredTable, profileGeneration == expectedProfileGeneration, case .notFound = error as? GCPAPIError {
                 discoveredTablesByProfileID.removeValue(forKey: profile.id)
             }
             return mapErrorState(error, previous: previous)
