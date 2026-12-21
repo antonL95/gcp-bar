@@ -75,6 +75,7 @@ public enum AppUpdaterError: Error, LocalizedError, Sendable {
     case appNotFoundInDMG
     case signatureVerificationFailed
     case notRunningFromAppBundle
+    case installLocationNotWritable
 
     public var errorDescription: String? {
         switch self {
@@ -96,6 +97,8 @@ public enum AppUpdaterError: Error, LocalizedError, Sendable {
             return "Update failed macOS code signature verification."
         case .notRunningFromAppBundle:
             return "In-app install requires running from GCPBar.app."
+        case .installLocationNotWritable:
+            return "GCPBar cannot replace itself in this folder. Move it to a folder you can write to, or install the update manually."
         }
     }
 }
@@ -110,17 +113,20 @@ public struct AppUpdater: AppUpdating {
     private let repository: String
     private let processRunner: ProcessRunning
     private let teamIdentifierProvider: @Sendable () -> String?
+    private let temporaryDirectory: URL
 
     public init(
         httpClient: HTTPClient = URLSessionHTTPClient(),
         repository: String = "antonL95/gcp-bar",
         processRunner: ProcessRunning = FoundationProcessRunner(),
-        teamIdentifierProvider: @escaping @Sendable () -> String? = { AppUpdater.runningTeamIdentifier() }
+        teamIdentifierProvider: @escaping @Sendable () -> String? = { AppUpdater.runningTeamIdentifier() },
+        temporaryDirectory: URL = FileManager.default.temporaryDirectory
     ) {
         self.httpClient = httpClient
         self.repository = repository
         self.processRunner = processRunner
         self.teamIdentifierProvider = teamIdentifierProvider
+        self.temporaryDirectory = temporaryDirectory
     }
 
     public static func runningTeamIdentifier(bundleURL: URL = Bundle.main.bundleURL) -> String? {
@@ -142,6 +148,32 @@ public struct AppUpdater: AppUpdating {
         }
         return team
     }
+
+    static let installScript = #"""
+    #!/bin/sh
+    pid="$1"
+    staged="$2"
+    target="$3"
+    backup="$4"
+    temp_dir="$5"
+    open_cmd="${6:-/usr/bin/open}"
+
+    while kill -0 "$pid" 2>/dev/null; do
+      sleep 0.2
+    done
+
+    if mv -- "$target" "$backup" 2>/dev/null; then
+      if mv -- "$staged" "$target" 2>/dev/null; then
+        rm -rf -- "$backup"
+      else
+        rm -rf -- "$target"
+        mv -- "$backup" "$target" 2>/dev/null || true
+      fi
+    fi
+
+    "$open_cmd" "$target"
+    rm -rf -- "$temp_dir"
+    """#
 
     static func signatureRequirement(teamIdentifier: String) -> String {
         "anchor apple generic and certificate leaf[subject.OU] = \"\(teamIdentifier)\""
@@ -215,6 +247,9 @@ public struct AppUpdater: AppUpdating {
         guard let teamIdentifier = teamIdentifierProvider() else {
             throw AppUpdaterError.unsignedRunningApp
         }
+        guard FileManager.default.isWritableFile(atPath: targetAppURL.deletingLastPathComponent().path) else {
+            throw AppUpdaterError.installLocationNotWritable
+        }
 
         var shaRequest = URLRequest(url: release.sha256URL)
         shaRequest.httpMethod = "GET"
@@ -234,81 +269,104 @@ public struct AppUpdater: AppUpdating {
             throw AppUpdaterError.checksumMismatch
         }
 
-        let tempDir = FileManager.default.temporaryDirectory
+        let tempDir = temporaryDirectory
             .appendingPathComponent("gcpbar-update-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
-        let dmgFile = tempDir.appendingPathComponent("GCPBar-\(release.tagName).dmg")
-        try dmgResponse.data.write(to: dmgFile, options: .atomic)
 
-        let mountPoint = tempDir.appendingPathComponent("mount", isDirectory: true)
-        try FileManager.default.createDirectory(at: mountPoint, withIntermediateDirectories: true)
+        do {
+            let dmgFile = tempDir.appendingPathComponent("GCPBar-\(release.tagName).dmg")
+            try dmgResponse.data.write(to: dmgFile, options: .atomic)
 
-        let runner = processRunner
-        let attachResult = try await runner.run(
+            let mountPoint = tempDir.appendingPathComponent("mount", isDirectory: true)
+            try FileManager.default.createDirectory(at: mountPoint, withIntermediateDirectories: true)
+
+            let stagedApp = tempDir.appendingPathComponent("GCPBar.app")
+            try await withMountedImage(dmgFile: dmgFile, mountPoint: mountPoint) { mountedVolume in
+                let mountedApp = mountedVolume.appendingPathComponent("GCPBar.app")
+                guard FileManager.default.fileExists(atPath: mountedApp.path) else {
+                    throw AppUpdaterError.appNotFoundInDMG
+                }
+
+                let verifyResult = try await processRunner.run(
+                    executableURL: URL(fileURLWithPath: "/usr/bin/codesign"),
+                    arguments: [
+                        "--verify",
+                        "--strict",
+                        "-R",
+                        "=" + Self.signatureRequirement(teamIdentifier: teamIdentifier),
+                        mountedApp.path
+                    ]
+                )
+                guard verifyResult.exitCode == 0 else {
+                    throw AppUpdaterError.signatureVerificationFailed
+                }
+
+                try FileManager.default.copyItem(at: mountedApp, to: stagedApp)
+            }
+
+            let pid = ProcessInfo.processInfo.processIdentifier
+            let backupApp = targetAppURL
+                .deletingLastPathComponent()
+                .appendingPathComponent(".\(targetAppURL.lastPathComponent).previous-\(UUID().uuidString)")
+            let scriptPath = tempDir.appendingPathComponent("install.sh")
+            try Self.installScript.write(to: scriptPath, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptPath.path)
+
+            let launcher = Process()
+            launcher.executableURL = URL(fileURLWithPath: "/bin/sh")
+            launcher.arguments = [
+                scriptPath.path,
+                String(pid),
+                stagedApp.path,
+                targetAppURL.path,
+                backupApp.path,
+                tempDir.path
+            ]
+            launcher.standardInput = FileHandle.nullDevice
+            launcher.standardOutput = FileHandle.nullDevice
+            launcher.standardError = FileHandle.nullDevice
+            try launcher.run()
+        } catch {
+            try? FileManager.default.removeItem(at: tempDir)
+            throw error
+        }
+    }
+
+    private func detachImage(at mountPoint: URL) async {
+        _ = try? await processRunner.run(
             executableURL: URL(fileURLWithPath: "/usr/bin/hdiutil"),
-            arguments: ["attach", dmgFile.path, "-nobrowse", "-quiet", "-mountpoint", mountPoint.path]
+            arguments: ["detach", mountPoint.path, "-quiet", "-force"]
         )
+    }
+
+    private func withMountedImage<T: Sendable>(
+        dmgFile: URL,
+        mountPoint: URL,
+        body: (URL) async throws -> T
+    ) async throws -> T {
+        let attachResult: ProcessOutput
+        do {
+            attachResult = try await processRunner.run(
+                executableURL: URL(fileURLWithPath: "/usr/bin/hdiutil"),
+                arguments: ["attach", dmgFile.path, "-nobrowse", "-quiet", "-mountpoint", mountPoint.path]
+            )
+        } catch {
+            await detachImage(at: mountPoint)
+            throw error
+        }
+
         guard attachResult.exitCode == 0 else {
             throw AppUpdaterError.mountFailed(attachResult.stderr)
         }
 
-        let mountedApp = mountPoint.appendingPathComponent("GCPBar.app")
-        guard FileManager.default.fileExists(atPath: mountedApp.path) else {
-            _ = try? await runner.run(
-                executableURL: URL(fileURLWithPath: "/usr/bin/hdiutil"),
-                arguments: ["detach", mountPoint.path, "-quiet", "-force"]
-            )
-            throw AppUpdaterError.appNotFoundInDMG
+        do {
+            let result = try await body(mountPoint)
+            await detachImage(at: mountPoint)
+            return result
+        } catch {
+            await detachImage(at: mountPoint)
+            throw error
         }
-
-        let verifyResult = try await runner.run(
-            executableURL: URL(fileURLWithPath: "/usr/bin/codesign"),
-            arguments: [
-                "--verify",
-                "--strict",
-                "-R",
-                "=" + Self.signatureRequirement(teamIdentifier: teamIdentifier),
-                mountedApp.path
-            ]
-        )
-        guard verifyResult.exitCode == 0 else {
-            _ = try? await runner.run(
-                executableURL: URL(fileURLWithPath: "/usr/bin/hdiutil"),
-                arguments: ["detach", mountPoint.path, "-quiet", "-force"]
-            )
-            throw AppUpdaterError.signatureVerificationFailed
-        }
-
-        let stagedApp = tempDir.appendingPathComponent("GCPBar.app")
-        try FileManager.default.copyItem(at: mountedApp, to: stagedApp)
-
-        _ = try? await runner.run(
-            executableURL: URL(fileURLWithPath: "/usr/bin/hdiutil"),
-            arguments: ["detach", mountPoint.path, "-quiet", "-force"]
-        )
-
-        let pid = ProcessInfo.processInfo.processIdentifier
-        let scriptPath = tempDir.appendingPathComponent("install.sh")
-        let script = """
-        #!/bin/sh
-        while kill -0 \(pid) 2>/dev/null; do
-          sleep 0.2
-        done
-        rm -rf "\(targetAppURL.path)"
-        mv "\(stagedApp.path)" "\(targetAppURL.path)"
-        open "\(targetAppURL.path)"
-        rm -rf "\(tempDir.path)"
-        """
-        try script.write(to: scriptPath, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptPath.path)
-
-        let launcher = Process()
-        launcher.executableURL = URL(fileURLWithPath: "/bin/sh")
-        launcher.arguments = [scriptPath.path]
-        launcher.standardInput = FileHandle.nullDevice
-        launcher.standardOutput = FileHandle.nullDevice
-        launcher.standardError = FileHandle.nullDevice
-        try launcher.run()
     }
 
     private struct GitHubReleaseResponse: Decodable {

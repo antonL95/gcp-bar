@@ -123,6 +123,7 @@ In **Settings > General**, set an optional custom executable path for each tool.
 
 - **Strictly read only:** GCP Bar never creates, modifies, stops, or deletes any GCP resource.
 - **No plaintext secrets:** Imported Service Account keys are stored in the macOS Keychain (`kSecAttrAccessibleAfterFirstUnlock`), never in `UserDefaults` or log files. OAuth access tokens stay in memory only.
+- **Local Compute history:** VM names, zones and run times stay on this Mac so monthly totals survive Google Cloud's short operation retention window. Totals are complete only from the first run and while the app runs at least every few days.
 - **Zero telemetry.** GCP Bar sends no analytics. It contacts Google Cloud for monitoring and GitHub for update checks. Quota commands run locally and may contact their providers. Each CLI manages its own sign in and credentials.
 
 ## License

@@ -174,7 +174,7 @@ elif [[ -n "${NOTARY_PROFILE}" ]]; then
   notarize_and_staple --keychain-profile "${NOTARY_PROFILE}"
 fi
 
-shasum -a 256 "${DMG_PATH}" > "${DMG_PATH}.sha256"
+(cd "${DIST_DIR}" && shasum -a 256 "${DMG_NAME}" > "${DMG_NAME}.sha256")
 
 echo "Packaged ${DMG_PATH}"
 cat "${DMG_PATH}.sha256"

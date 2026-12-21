@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version tag (e.g. v0.1.0)"
+        description: "Release version (e.g. v0.1.0), ignored when running on a tag"
         required: true
         default: "v0.1.0"
 
@@ -29,10 +29,22 @@ jobs:
           APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
           APPLE_SIGN_IDENTITY: ${{ secrets.APPLE_SIGN_IDENTITY }}
           APPLE_ASC_KEY_P8_BASE64: ${{ secrets.APPLE_ASC_KEY_P8_BASE64 }}
+          APPLE_ASC_KEY_ID: ${{ secrets.APPLE_ASC_KEY_ID }}
+          APPLE_ASC_ISSUER_ID: ${{ secrets.APPLE_ASC_ISSUER_ID }}
         run: |
-          if [[ -z "${APPLE_CERT_P12_BASE64}" || -z "${APPLE_SIGN_IDENTITY}" ]]; then
+          required=(APPLE_CERT_P12_BASE64 APPLE_SIGN_IDENTITY APPLE_ASC_KEY_P8_BASE64 APPLE_ASC_KEY_ID APPLE_ASC_ISSUER_ID)
+          missing=()
+          for name in "${required[@]}"; do
+            if [[ -z "${!name}" ]]; then
+              missing+=("${name}")
+            fi
+          done
+          if (( ${#missing[@]} == ${#required[@]} )); then
             echo "Apple Developer signing secrets not set; falling back to ad-hoc signing."
             exit 0
+          elif (( ${#missing[@]} > 0 )); then
+            echo "Missing Apple signing secrets: ${missing[*]}" >&2
+            exit 1
           fi
 
           KEYCHAIN_PATH="${RUNNER_TEMP}/build.keychain-db"
@@ -48,10 +60,8 @@ jobs:
           security list-keychains -d user -s "${KEYCHAIN_PATH}" login.keychain-db
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
 
-          if [[ -n "${APPLE_ASC_KEY_P8_BASE64}" ]]; then
-            echo -n "${APPLE_ASC_KEY_P8_BASE64}" | base64 --decode -o "${RUNNER_TEMP}/AuthKey.p8"
-            echo "ASC_KEY_PATH=${RUNNER_TEMP}/AuthKey.p8" >> "${GITHUB_ENV}"
-          fi
+          echo -n "${APPLE_ASC_KEY_P8_BASE64}" | base64 --decode -o "${RUNNER_TEMP}/AuthKey.p8"
+          echo "ASC_KEY_PATH=${RUNNER_TEMP}/AuthKey.p8" >> "${GITHUB_ENV}"
           rm -f "${CERT_PATH}"
 
       - name: Build, sign, and notarize universal DMG
@@ -62,8 +72,9 @@ jobs:
           ASC_ISSUER_ID: ${{ secrets.APPLE_ASC_ISSUER_ID }}
           INPUT_VERSION: ${{ github.event.inputs.version }}
         run: |
-          VERSION="${GITHUB_REF_NAME}"
-          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            VERSION="${GITHUB_REF_NAME}"
+          else
             VERSION="${INPUT_VERSION}"
           fi
           export SIGN_IDENTITY="${APPLE_SIGN_IDENTITY:--}"

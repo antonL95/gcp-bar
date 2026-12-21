@@ -112,6 +112,14 @@ final class AuthTests: XCTestCase {
         XCTAssertEqual(token, "ya29.test-token")
     }
 
+    func testGCloudPathExpandsTilde() {
+        let expected = NSHomeDirectory() + "/bin/gcloud"
+        XCTAssertEqual(
+            GCloudTokenProvider.resolveGCloudPath(customPath: "~/bin/gcloud", executable: { $0 == expected }),
+            expected
+        )
+    }
+
     func testProcessRunnerPrependsHomebrewPathsAndSetsCloudSDKPython() {
         let baseEnv = ["PATH": "/usr/bin:/bin"]
         let env = FoundationProcessRunner.augmentedEnvironment(

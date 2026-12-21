@@ -168,4 +168,31 @@ final class ProfileStoreTests: XCTestCase {
         s.customCodexPath = "/x"
         XCTAssertEqual(try JSONDecoder().decode(GlobalSettings.self, from: JSONEncoder().encode(s)), s)
     }
+
+    func testNormalizedGlobalSettings() {
+        let paths: [WritableKeyPath<GlobalSettings, String?>] = [
+            \.customGCloudPath, \.customAgyPath, \.customClaudePath, \.customCodexPath
+        ]
+        for path in paths {
+            var settings = GlobalSettings()
+            settings[keyPath: path] = "  /a "
+            XCTAssertEqual(settings.normalized()[keyPath: path], "/a")
+            settings[keyPath: path] = "   "
+            XCTAssertNil(settings.normalized()[keyPath: path])
+        }
+
+        var updates = GlobalSettings(automaticallyCheckForUpdates: false, automaticallyInstallUpdates: true)
+        XCTAssertFalse(updates.normalized().automaticallyInstallUpdates)
+        updates.automaticallyCheckForUpdates = true
+        XCTAssertTrue(updates.normalized().automaticallyInstallUpdates)
+
+        let intervals = GlobalSettings(
+            bigQueryRefreshMinutes: 31,
+            computeRefreshMinutes: 11,
+            antigravityRefreshMinutes: 7
+        ).normalized()
+        XCTAssertEqual(intervals.bigQueryRefreshMinutes, 31)
+        XCTAssertEqual(intervals.computeRefreshMinutes, 11)
+        XCTAssertEqual(intervals.antigravityRefreshMinutes, 7)
+    }
 }
